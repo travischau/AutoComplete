@@ -1,0 +1,1050 @@
+﻿<#
+.SYNOPSIS
+    AutoDict - an in-memory auto-completion dictionary driven by global hotkeys.
+
+.DESCRIPTION
+    While this script is running (hotkeys work in any application):
+
+      F2            Add the whole focused input field to the dictionary (trimmed,
+                    duplicates ignored), then press Enter.
+      Shift+F2      Delete the most recently added dictionary entry.
+
+      F3            Complete/replace the focused field from the dictionary (ignoring case):
+                    - Exact match              : log a perfect match and press Enter.
+                    - One entry contains it    : replace the ENTIRE field with that entry
+                                                 (e.g. "pl" -> "application").
+                    - No entry contains it     : replace with the most similar entry
+                                                 if it is >= 65% similar (typo correction).
+                    - Several entries tie      : a pop-up list opens; pick one with the
+                                                 arrow keys or mouse and press Enter.
+                    Every replacement logs what was replaced and what replaced it.
+
+      F4            Open a search box that suggests dictionary entries as you type.
+                    Enter replaces the focused field with the highlighted entry.
+      Shift+F4      Open a search box to pick a dictionary entry to DELETE.
+
+      Ctrl+Alt+C    Reset the dictionary to the default words.
+      Ctrl+Alt+Q    Empty the dictionary and exit.
+
+    Blocked words: if F2 tries to add one, or F3 matches one, the field is cleared
+    and Enter is pressed instead.
+
+    Edit the DEFAULT WORDS and BLOCKED WORDS lists just below the parameters.
+
+    The dictionary only lives in RAM. It is gone when the script closes.
+
+    Console commands (type them while THIS window has focus):
+      C = reset to defaults   L = list dictionary   H = help   Q = quit (Ctrl+C also works)
+
+    The field is read by sending Ctrl+A / Ctrl+C and written by sending Ctrl+A / Ctrl+V,
+    so it works in any application that supports those shortcuts. After every
+    replace the clipboard is cleared. When nothing is replaced (e.g. F2), your
+    clipboard text is put back as it was.
+
+    Works with Windows PowerShell 3.0 - 5.1 and PowerShell 7+ (Windows only).
+
+.PARAMETER Threshold
+    Minimum similarity (percent) for a fuzzy match. Default 65.
+
+.EXAMPLE
+    AutoDict.cmd
+    Double-click the launcher next to this script. It runs this script with the
+    execution policy bypassed for that run only; no system setting is changed.
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\AutoDict.ps1
+.EXAMPLE
+    pwsh -File .\AutoDict.ps1 -Threshold 70
+#>
+[CmdletBinding()]
+param(
+    [ValidateRange(0, 100)]
+    [double]$Threshold = 65,
+
+    # How long to wait for the target application to put text on the clipboard.
+    [ValidateRange(50, 5000)]
+    [int]$ClipboardTimeoutMs = 600,
+
+    # Small pause between simulated key presses so slower apps keep up.
+    [ValidateRange(0, 1000)]
+    [int]$KeyDelayMs = 40,
+
+    # How long to wait after pasting before the clipboard is cleared.
+    # Raise this if an app still pastes the wrong text.
+    [ValidateRange(50, 5000)]
+    [int]$PasteDelayMs = 300
+)
+
+# ===========================================================================
+#  DEFAULT WORDS
+#  The dictionary starts with these, and goes back to them on Ctrl+Alt+C.
+#  One word or phrase per line, in single quotes. Example:
+#      'application'
+#      'Hello World'
+# ===========================================================================
+$DefaultWords = @(
+
+)
+
+# ===========================================================================
+#  BLOCKED WORDS
+#  If F2 tries to add one of these, or F3 matches one of these, the current
+#  field is cleared and Enter is pressed instead. Matching ignores case.
+#  One word or phrase per line, in single quotes.
+# ===========================================================================
+$BlockedWords = @(
+
+)
+
+# ===========================================================================
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+if ($env:OS -ne 'Windows_NT') {
+    Write-Error 'AutoDict needs Windows: it uses Win32 hotkeys, keyboard input and the clipboard.'
+    return
+}
+
+# Show non-ASCII words correctly in the console.
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+
+# ---------------------------------------------------------------------------
+# Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
+# Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
+# ---------------------------------------------------------------------------
+$NativeVersion = 3
+$existingType = 'AutoDict.Native' -as [type]
+if ($existingType) {
+    $versionField = $existingType.GetField('Version')
+    if ($null -eq $versionField -or $versionField.GetValue($null) -ne $NativeVersion) {
+        Write-Error 'An older version of AutoDict was loaded in this PowerShell session. Open a new PowerShell window and run the script again.'
+        return
+    }
+}
+else {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace AutoDict
+{
+    public static class Native
+    {
+        public const int Version = 3;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint   message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint   time;
+            public POINT  pt;
+        }
+
+        // ---- hotkeys / message queue ----
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        // ---- window focus ----
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        // ---- keyboard ----
+        [DllImport("user32.dll")]
+        static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+        [DllImport("user32.dll")]
+        static extern short GetAsyncKeyState(int vKey);
+
+        const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+        const uint KEYEVENTF_KEYUP       = 0x0002;
+
+        static bool IsExtended(byte vk)
+        {
+            // Navigation keys that live on the extended part of the keyboard.
+            return vk == 0x21 || vk == 0x22 || vk == 0x23 || vk == 0x24 ||  // PgUp PgDn End Home
+                   vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28 ||  // arrows
+                   vk == 0x2D || vk == 0x2E;                                // Insert Delete
+        }
+
+        public static void Key(byte vk, bool up)
+        {
+            uint flags = up ? KEYEVENTF_KEYUP : 0u;
+            if (IsExtended(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+            byte scan = (byte)MapVirtualKey(vk, 0);
+            keybd_event(vk, scan, flags, UIntPtr.Zero);
+        }
+
+        public static void Tap(byte vk)
+        {
+            Key(vk, false);
+            Key(vk, true);
+        }
+
+        public static void Chord(byte modifier, byte vk)
+        {
+            Key(modifier, false);
+            Key(vk, false);
+            Key(vk, true);
+            Key(modifier, true);
+        }
+
+        // True while Shift, Ctrl, Alt or a Windows key is physically held down.
+        public static bool AnyModifierDown()
+        {
+            int[] keys = { 0x10, 0x11, 0x12, 0x5B, 0x5C };
+            foreach (int k in keys)
+                if ((GetAsyncKeyState(k) & 0x8000) != 0) return true;
+            return false;
+        }
+
+        // ---- clipboard (CF_UNICODETEXT) ----
+        [DllImport("user32.dll", SetLastError = true)] static extern bool   OpenClipboard(IntPtr hWndNewOwner);
+        [DllImport("user32.dll")]                      static extern bool   CloseClipboard();
+        [DllImport("user32.dll")]                      static extern bool   EmptyClipboard();
+        [DllImport("user32.dll")]                      static extern IntPtr GetClipboardData(uint uFormat);
+        [DllImport("user32.dll")]                      static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+        [DllImport("user32.dll")]                      static extern uint   GetClipboardSequenceNumber();
+        [DllImport("kernel32.dll")]                    static extern IntPtr GlobalLock(IntPtr hMem);
+        [DllImport("kernel32.dll")]                    static extern bool   GlobalUnlock(IntPtr hMem);
+        [DllImport("kernel32.dll")]                    static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+        [DllImport("kernel32.dll")]                    static extern IntPtr GlobalFree(IntPtr hMem);
+
+        const uint CF_UNICODETEXT = 13;
+        const uint GMEM_MOVEABLE  = 0x0002;
+
+        static bool TryOpenClipboard()
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                if (OpenClipboard(IntPtr.Zero)) return true;
+                Thread.Sleep(15);
+            }
+            return false;
+        }
+
+        public static uint ClipboardSequence()
+        {
+            return GetClipboardSequenceNumber();
+        }
+
+        // Returns null when the clipboard holds no text.
+        public static string GetText()
+        {
+            if (!TryOpenClipboard()) return null;
+            try
+            {
+                IntPtr h = GetClipboardData(CF_UNICODETEXT);
+                if (h == IntPtr.Zero) return null;
+                IntPtr p = GlobalLock(h);
+                if (p == IntPtr.Zero) return null;
+                try { return Marshal.PtrToStringUni(p); }
+                finally { GlobalUnlock(h); }
+            }
+            finally { CloseClipboard(); }
+        }
+
+        public static bool SetText(string text)
+        {
+            if (!TryOpenClipboard()) return false;
+            try
+            {
+                EmptyClipboard();
+                if (string.IsNullOrEmpty(text)) return true;
+
+                int bytes = (text.Length + 1) * 2;
+                IntPtr h = GlobalAlloc(GMEM_MOVEABLE, new UIntPtr((uint)bytes));
+                if (h == IntPtr.Zero) return false;
+
+                IntPtr p = GlobalLock(h);
+                if (p == IntPtr.Zero) { GlobalFree(h); return false; }
+                Marshal.Copy(text.ToCharArray(), 0, p, text.Length);
+                Marshal.WriteInt16(p, text.Length * 2, 0);   // null terminator
+                GlobalUnlock(h);
+
+                if (SetClipboardData(CF_UNICODETEXT, h) == IntPtr.Zero) { GlobalFree(h); return false; }
+                return true;   // the system owns the memory now
+            }
+            finally { CloseClipboard(); }
+        }
+
+        // ---- similarity ----
+        public static int Levenshtein(string a, string b)
+        {
+            if (a.Length == 0) return b.Length;
+            if (b.Length == 0) return a.Length;
+
+            int[] prev = new int[b.Length + 1];
+            int[] curr = new int[b.Length + 1];
+            for (int j = 0; j <= b.Length; j++) prev[j] = j;
+
+            for (int i = 1; i <= a.Length; i++)
+            {
+                curr[0] = i;
+                for (int j = 1; j <= b.Length; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    curr[j] = Math.Min(Math.Min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+                }
+                int[] t = prev; prev = curr; curr = t;
+            }
+            return prev[b.Length];
+        }
+
+        // Case-insensitive similarity in percent (0-100).
+        public static double Similarity(string a, string b)
+        {
+            a = a.ToLowerInvariant();
+            b = b.ToLowerInvariant();
+            int max = Math.Max(a.Length, b.Length);
+            if (max == 0) return 100.0;
+            return (1.0 - (double)Levenshtein(a, b) / max) * 100.0;
+        }
+
+        class Hit { public string Word; public int Rank; public double Score; public int Index; }
+
+        // Suggestions for a typed query, best first (ignoring case):
+        //   1. entries that START with the query
+        //   2. entries that CONTAIN the query
+        //   3. only if nothing contains it: entries at least `threshold` percent similar
+        // Within a group: most similar first, then dictionary order.
+        // An empty query returns every entry in dictionary order.
+        public static string[] RankMatches(string[] words, string query, double threshold)
+        {
+            if (words == null) return new string[0];
+            query = (query ?? "").Trim();
+            if (query.Length == 0) return (string[])words.Clone();
+
+            List<Hit> hits = new List<Hit>();
+            for (int i = 0; i < words.Length; i++)
+            {
+                int pos = words[i].IndexOf(query, StringComparison.OrdinalIgnoreCase);
+                if (pos >= 0)
+                    hits.Add(new Hit { Word = words[i], Rank = pos == 0 ? 0 : 1, Score = Similarity(query, words[i]), Index = i });
+            }
+            if (hits.Count == 0)
+            {
+                for (int i = 0; i < words.Length; i++)
+                {
+                    double s = Similarity(query, words[i]);
+                    if (s >= threshold) hits.Add(new Hit { Word = words[i], Rank = 2, Score = s, Index = i });
+                }
+            }
+            hits.Sort(delegate (Hit x, Hit y)
+            {
+                int c = x.Rank.CompareTo(y.Rank);
+                if (c != 0) return c;
+                c = y.Score.CompareTo(x.Score);
+                if (c != 0) return c;
+                return x.Index.CompareTo(y.Index);
+            });
+
+            string[] result = new string[hits.Count];
+            for (int i = 0; i < hits.Count; i++) result[i] = hits[i].Word;
+            return result;
+        }
+    }
+}
+'@
+}
+
+# Windows Forms is used for the pop-ups.
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+try { [System.Windows.Forms.Application]::EnableVisualStyles() } catch { }
+
+# ---------------------------------------------------------------------------
+# Constants and state
+# ---------------------------------------------------------------------------
+$WM_HOTKEY    = 0x0312
+$PM_REMOVE    = 0x0001
+
+$MOD_ALT      = 0x0001
+$MOD_CONTROL  = 0x0002
+$MOD_SHIFT    = 0x0004
+$MOD_NOREPEAT = 0x4000   # holding the keys down does not repeat the hotkey
+
+$VK_BACK    = 0x08
+$VK_RETURN  = 0x0D
+$VK_CONTROL = 0x11
+$VK_END     = 0x23
+$VK_A       = 0x41
+$VK_C       = 0x43
+$VK_Q       = 0x51
+$VK_V       = 0x56
+$VK_F2      = 0x71
+$VK_F3      = 0x72
+$VK_F4      = 0x73
+
+# Insertion-ordered list (last item = most recently added) + case-insensitive set for duplicate checks.
+$script:Dictionary    = New-Object 'System.Collections.Generic.List[string]'
+$script:DictionarySet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+
+# Blocked words, trimmed, case-insensitive.
+$script:BlockedSet = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($w in $BlockedWords) {
+    if ($null -ne $w -and ([string]$w).Trim().Length -gt 0) { [void]$script:BlockedSet.Add(([string]$w).Trim()) }
+}
+
+$script:Running = $true
+$script:ClipboardCleared = $false
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+function Write-Log {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Message,
+        [ValidateSet('INFO', 'ADDED', 'SKIPPED', 'DELETED', 'BLOCKED', 'RESET', 'PERFECT', 'REPLACE', 'NOMATCH', 'WARN', 'ERROR')]
+        [string]$Level = 'INFO'
+    )
+    $colors = @{
+        INFO    = 'Gray'
+        ADDED   = 'Green'
+        SKIPPED = 'Yellow'
+        DELETED = 'DarkYellow'
+        BLOCKED = 'Red'
+        RESET   = 'Cyan'
+        PERFECT = 'Cyan'
+        REPLACE = 'Magenta'
+        NOMATCH = 'Yellow'
+        WARN    = 'Yellow'
+        ERROR   = 'Red'
+    }
+    $line = '[{0}] [{1,-7}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
+    Write-Host $line -ForegroundColor $colors[$Level]
+}
+
+# ---------------------------------------------------------------------------
+# Dictionary helpers
+# ---------------------------------------------------------------------------
+function Test-Blocked([string]$Word) { return $script:BlockedSet.Contains($Word.Trim()) }
+
+function Find-Entry([string]$Word) {
+    foreach ($w in $script:Dictionary) {
+        if ([string]::Equals($w, $Word, [System.StringComparison]::OrdinalIgnoreCase)) { return $w }
+    }
+    return $null
+}
+
+function Remove-Entry([string]$Word) {
+    $existing = Find-Entry $Word
+    if ($null -eq $existing) { return $false }
+    [void]$script:Dictionary.Remove($existing)
+    [void]$script:DictionarySet.Remove($existing)
+    return $true
+}
+
+# Empty the dictionary and load the default words.
+function Reset-Dictionary {
+    $removed = $script:Dictionary.Count
+    $script:Dictionary.Clear()
+    $script:DictionarySet.Clear()
+    foreach ($w in $DefaultWords) {
+        if ($null -eq $w) { continue }
+        $word = ([string]$w).Trim()
+        if ($word.Length -eq 0) { continue }
+        if (Test-Blocked $word) { Write-Log ("Default word '{0}' is also a blocked word; skipped." -f $word) -Level WARN; continue }
+        if ($script:DictionarySet.Add($word)) { $script:Dictionary.Add($word) }
+    }
+    Write-Log ('Dictionary reset: {0} removed, {1} default word(s) loaded.' -f $removed, $script:Dictionary.Count) -Level RESET
+}
+
+# Everything F3 can match against: the dictionary plus blocked words.
+function Get-MatchPool {
+    $pool = New-Object 'System.Collections.Generic.List[string]'
+    $pool.AddRange($script:Dictionary)
+    foreach ($b in $script:BlockedSet) { if (-not $script:DictionarySet.Contains($b)) { $pool.Add($b) } }
+    return , $pool.ToArray()
+}
+
+# ---------------------------------------------------------------------------
+# Field helpers (simulated keyboard + clipboard)
+# ---------------------------------------------------------------------------
+function Wait-Keys { if ($KeyDelayMs -gt 0) { Start-Sleep -Milliseconds $KeyDelayMs } }
+
+# A held Shift/Ctrl/Alt would turn Ctrl+A into Ctrl+Shift+A etc., so wait (briefly) for release.
+function Wait-ModifiersReleased {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ([AutoDict.Native]::AnyModifierDown() -and $sw.ElapsedMilliseconds -lt 1500) { Start-Sleep -Milliseconds 15 }
+}
+
+# Select everything in the focused field and copy it. Returns '' for an empty field.
+function Get-FieldText {
+    Wait-ModifiersReleased
+    $before = [AutoDict.Native]::ClipboardSequence()
+
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_A); Wait-Keys
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_C)
+
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $ClipboardTimeoutMs) {
+        if ([AutoDict.Native]::ClipboardSequence() -ne $before) {
+            Start-Sleep -Milliseconds 15
+            $text = [AutoDict.Native]::GetText()
+            if ($null -eq $text) { return '' }
+            return $text
+        }
+        Start-Sleep -Milliseconds 10
+    }
+    # Nothing was copied: most apps copy nothing when the selection is empty.
+    return ''
+}
+
+# Replace the ENTIRE contents of the focused field.
+# The clipboard is cleared afterwards, so nothing old can be pasted by mistake.
+function Set-FieldText([string]$Text) {
+    Wait-ModifiersReleased
+
+    # Put the word on the clipboard and read it back, so we never paste stale text.
+    $ok = $false
+    for ($try = 0; $try -lt 5 -and -not $ok; $try++) {
+        if ([AutoDict.Native]::SetText($Text)) {
+            Start-Sleep -Milliseconds 10
+            $ok = ([AutoDict.Native]::GetText() -ceq $Text)
+        }
+        if (-not $ok) { Start-Sleep -Milliseconds 30 }
+    }
+    if (-not $ok) {
+        Write-Log 'Could not put the word on the clipboard; field was not replaced.' -Level ERROR
+        return $false
+    }
+
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_A); Wait-Keys
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_V)
+    Start-Sleep -Milliseconds $PasteDelayMs   # let the target app finish pasting
+
+    [void][AutoDict.Native]::SetText('')      # clear the clipboard
+    $script:ClipboardCleared = $true
+    return $true
+}
+
+# Collapse any selection (so Enter cannot overwrite it) and press Enter.
+function Send-Enter {
+    Wait-ModifiersReleased
+    [AutoDict.Native]::Tap($VK_END); Wait-Keys
+    [AutoDict.Native]::Tap($VK_RETURN)
+}
+
+# Empty the focused field, then press Enter.
+function Clear-FieldAndEnter {
+    Wait-ModifiersReleased
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_A); Wait-Keys
+    [AutoDict.Native]::Tap($VK_BACK); Wait-Keys
+    [AutoDict.Native]::Tap($VK_RETURN)
+}
+
+# Run an action while preserving the user's clipboard text.
+# If the action replaced a field, the clipboard stays cleared instead of being restored.
+function Invoke-WithClipboardSaved([scriptblock]$Action) {
+    $saved = [AutoDict.Native]::GetText()
+    $script:ClipboardCleared = $false
+    try {
+        & $Action
+    }
+    finally {
+        if (-not $script:ClipboardCleared -and $null -ne $saved) { [void][AutoDict.Native]::SetText($saved) }
+    }
+}
+
+# Give focus back to the window that was in front before a pop-up.
+function Restore-Focus([IntPtr]$Window) {
+    if ($Window -ne [IntPtr]::Zero) {
+        [void][AutoDict.Native]::SetForegroundWindow($Window)
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+# Replace the field with a word and log the before/after on two aligned lines.
+# A blocked word clears the field and presses Enter instead.
+function Complete-Field([string]$Typed, [string]$Word, [string]$Detail) {
+    if (Test-Blocked $Word) {
+        Write-Log ("'{0}' matched blocked word '{1}'. Field cleared and Enter pressed." -f $Typed, $Word) -Level BLOCKED
+        Clear-FieldAndEnter
+        return
+    }
+    if (Set-FieldText $Word) {
+        # Labels have equal width so the two values line up for easy comparison.
+        Write-Log ("Replaced : '{0}'" -f $Typed) -Level REPLACE
+        Write-Log ("With     : '{0}'  ({1})" -f $Word, $Detail) -Level REPLACE
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Pop-up picker
+#   -Search : a text box on top; the list shows suggestions as you type.
+#   default : just the list of the given words.
+# Arrow keys / mouse to move, Enter or double-click to choose, Esc to cancel.
+# Returns the chosen word, or $null.
+# ---------------------------------------------------------------------------
+function Show-Picker {
+    param(
+        [string]$Title,
+        [string]$Prompt,
+        [string[]]$Words,
+        [switch]$Search
+    )
+
+    $form = New-Object System.Windows.Forms.Form
+    try {
+        $form.Text            = $Title
+        $form.StartPosition   = 'CenterScreen'
+        $form.FormBorderStyle = 'SizableToolWindow'   # drag the edges to resize
+        $form.TopMost         = $true
+        $form.ShowInTaskbar   = $false
+        $form.MinimizeBox     = $false
+        $form.MaximizeBox     = $false
+        $form.Tag             = @{ Words = $Words; Threshold = $Threshold }
+
+        $font = New-Object System.Drawing.Font('Segoe UI', 11)
+
+        $list = New-Object System.Windows.Forms.ListBox
+        $list.Name           = 'list'
+        $list.Dock           = 'Fill'
+        $list.IntegralHeight = $false
+        $list.Font           = $font
+        foreach ($w in $Words) { [void]$list.Items.Add($w) }
+        if ($list.Items.Count -gt 0) { $list.SelectedIndex = 0 }
+
+        $label = New-Object System.Windows.Forms.Label
+        $label.Name     = 'label'
+        $label.Dock     = 'Top'
+        $label.AutoSize = $false
+        $label.Padding  = New-Object System.Windows.Forms.Padding(6, 4, 6, 4)
+        $label.Text     = $Prompt
+
+        # Docking: the control added LAST docks first, so add Fill, then the Top ones bottom-up.
+        $form.Controls.Add($list)
+
+        if ($Search) {
+            $box = New-Object System.Windows.Forms.TextBox
+            $box.Name = 'search'
+            $box.Dock = 'Top'
+            $box.Font = $font
+            $form.Controls.Add($box)
+
+            # Refresh suggestions on every keystroke.
+            $box.add_TextChanged({
+                param($sender, $e)
+                $f = $sender.FindForm()
+                $l = $f.Controls['list']
+                $matches_ = [AutoDict.Native]::RankMatches($f.Tag.Words, $sender.Text, $f.Tag.Threshold)
+                $l.BeginUpdate()
+                $l.Items.Clear()
+                foreach ($m in $matches_) { [void]$l.Items.Add($m) }
+                if ($l.Items.Count -gt 0) { $l.SelectedIndex = 0 }
+                $l.EndUpdate()
+            })
+
+            # Keep typing in the box while arrows/Page keys move the list highlight.
+            $box.add_KeyDown({
+                param($sender, $e)
+                $f = $sender.FindForm()
+                $l = $f.Controls['list']
+                $k = $e.KeyCode
+                $step = 0
+                if     ($k -eq [System.Windows.Forms.Keys]::Down)     { $step = 1 }
+                elseif ($k -eq [System.Windows.Forms.Keys]::Up)       { $step = -1 }
+                elseif ($k -eq [System.Windows.Forms.Keys]::PageDown) { $step = 8 }
+                elseif ($k -eq [System.Windows.Forms.Keys]::PageUp)   { $step = -8 }
+                elseif ($k -eq [System.Windows.Forms.Keys]::Enter) {
+                    $e.SuppressKeyPress = $true
+                    if ($null -ne $l.SelectedItem) { $f.DialogResult = [System.Windows.Forms.DialogResult]::OK }
+                }
+                elseif ($k -eq [System.Windows.Forms.Keys]::Escape) {
+                    $e.SuppressKeyPress = $true
+                    $f.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+                }
+                if ($step -ne 0) {
+                    $e.SuppressKeyPress = $true
+                    if ($l.Items.Count -gt 0) {
+                        $l.SelectedIndex = [Math]::Max(0, [Math]::Min($l.Items.Count - 1, $l.SelectedIndex + $step))
+                    }
+                }
+            })
+
+            # Typing while the list has focus goes back into the search box.
+            $list.add_KeyPress({
+                param($sender, $e)
+                if (-not [char]::IsControl($e.KeyChar)) {
+                    $b = $sender.FindForm().Controls['search']
+                    $b.Focus()
+                    $b.AppendText([string]$e.KeyChar)
+                    $e.Handled = $true
+                }
+            })
+        }
+
+        $form.Controls.Add($label)
+
+        $list.add_KeyDown({
+            param($sender, $e)
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+                $e.SuppressKeyPress = $true
+                if ($null -ne $sender.SelectedItem) { $sender.FindForm().DialogResult = [System.Windows.Forms.DialogResult]::OK }
+            }
+            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+                $e.SuppressKeyPress = $true
+                $sender.FindForm().DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+            }
+        })
+        $list.add_MouseDoubleClick({
+            param($sender, $e)
+            if ($sender.IndexFromPoint($e.Location) -ge 0) {
+                $sender.FindForm().DialogResult = [System.Windows.Forms.DialogResult]::OK
+            }
+        })
+        $form.add_Shown({
+            param($sender, $e)
+            [void][AutoDict.Native]::SetForegroundWindow($sender.Handle)
+            $sender.Activate()
+            $first = $sender.Controls['search']
+            if ($null -eq $first) { $first = $sender.Controls['list'] }
+            $sender.ActiveControl = $first
+        })
+
+        # ---- size the window from real measurements (works at any display scaling) ----
+        [void]$form.Handle; [void]$list.Handle   # create handles so sizes are accurate
+        $area = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+
+        # Row height: whichever is larger, the list's own value or the measured font height.
+        $rowH = [Math]::Max($list.ItemHeight, [System.Windows.Forms.TextRenderer]::MeasureText('Ag', $font).Height + 2)
+
+        # Width: fit the longest word (plus room for the scroll bar), between 520 px and 90% of the screen.
+        $longest = 0
+        foreach ($w in $Words) {
+            $longest = [Math]::Max($longest, [System.Windows.Forms.TextRenderer]::MeasureText([string]$w, $font).Width)
+        }
+        $width = [Math]::Min([int]($area.Width * 0.9), [Math]::Max(520, $longest + [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth + 40))
+
+        # Label: tall enough for its wrapped text.
+        $label.Height = $label.GetPreferredSize((New-Object System.Drawing.Size(($width - 12), 0))).Height + 8
+
+        # Rows: every tied word up to 15 (at least 5); the search box always shows 15.
+        $rows = if ($Search) { 15 } else { [Math]::Min([Math]::Max($Words.Count, 5), 15) }
+        $extra = if ($Search) { $box.PreferredHeight } else { 0 }
+        $height = [Math]::Min([int]($area.Height * 0.85), $label.Height + $extra + $rows * $rowH + 8)
+
+        $form.ClientSize  = New-Object System.Drawing.Size($width, $height)
+        $form.MinimumSize = New-Object System.Drawing.Size(300, ($form.Height - $form.ClientSize.Height + $label.Height + $extra + 3 * $rowH))
+
+        $result = $form.ShowDialog()
+        if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $null -ne $list.SelectedItem) {
+            return [string]$list.SelectedItem
+        }
+        return $null
+    }
+    finally {
+        $form.Dispose()
+    }
+}
+
+# ---------------------------------------------------------------------------
+# F2 - add to dictionary
+# ---------------------------------------------------------------------------
+function Invoke-AddEntry {
+    Invoke-WithClipboardSaved {
+        $entry = (Get-FieldText).Trim()
+
+        if ($entry.Length -eq 0) {
+            Write-Log 'Not added: the input field is empty.' -Level SKIPPED
+        }
+        elseif (Test-Blocked $entry) {
+            Write-Log ("Not added: '{0}' is a blocked word. Field cleared and Enter pressed." -f $entry) -Level BLOCKED
+            Clear-FieldAndEnter
+            return
+        }
+        elseif ($script:DictionarySet.Contains($entry)) {
+            Write-Log ("Not added: '{0}' is already in the dictionary (as '{1}')." -f $entry, (Find-Entry $entry)) -Level SKIPPED
+        }
+        else {
+            [void]$script:DictionarySet.Add($entry)
+            $script:Dictionary.Add($entry)
+            Write-Log ("Added: '{0}'  (dictionary size: {1})" -f $entry, $script:Dictionary.Count) -Level ADDED
+        }
+
+        Send-Enter
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Shift+F2 - delete the most recently added entry
+# ---------------------------------------------------------------------------
+function Invoke-DeleteLast {
+    if ($script:Dictionary.Count -eq 0) {
+        Write-Log 'Nothing to delete: the dictionary is empty.' -Level SKIPPED
+        return
+    }
+    $last = $script:Dictionary[$script:Dictionary.Count - 1]
+    $script:Dictionary.RemoveAt($script:Dictionary.Count - 1)
+    [void]$script:DictionarySet.Remove($last)
+    Write-Log ("Deleted last added entry: '{0}'  (dictionary size: {1})" -f $last, $script:Dictionary.Count) -Level DELETED
+}
+
+# ---------------------------------------------------------------------------
+# F3 - complete / replace from dictionary
+# ---------------------------------------------------------------------------
+function Invoke-Complete {
+    Invoke-WithClipboardSaved {
+        # Remember the window being typed in so focus can go back to it after a pop-up.
+        $targetWindow = [AutoDict.Native]::GetForegroundWindow()
+        $typed = (Get-FieldText).Trim()
+
+        if ($typed.Length -eq 0) {
+            Write-Log 'Nothing to complete: the input field is empty.' -Level NOMATCH
+            return
+        }
+
+        $pool = Get-MatchPool
+        if ($pool.Count -eq 0) {
+            Write-Log 'Nothing to complete: the dictionary is empty (add words with F2).' -Level NOMATCH
+            return
+        }
+
+        # 1. Exact match (ignoring case)
+        foreach ($w in $pool) {
+            if ([string]::Equals($w, $typed, [System.StringComparison]::OrdinalIgnoreCase)) {
+                if (Test-Blocked $w) {
+                    Complete-Field $typed $w 'exact match'   # clears the field and presses Enter
+                    return
+                }
+                if ($w -cne $typed) {
+                    # Same word, different casing: use the dictionary's casing.
+                    [void](Set-FieldText $w)
+                }
+                Write-Log ("Perfect match: '{0}'" -f $w) -Level PERFECT
+                Send-Enter
+                return
+            }
+        }
+
+        # 2. Entries that contain the input (ignoring case), best first.
+        $candidates = @()
+        foreach ($w in $pool) {
+            if ($w.IndexOf($typed, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $candidates += $w }
+        }
+        $detail = 'only entry containing it'
+        if ($candidates.Count -gt 1) {
+            $candidates = @([AutoDict.Native]::RankMatches([string[]]$candidates, $typed, 0))
+        }
+
+        # 3. Nothing contains it: the most similar entries at or above the threshold.
+        if ($candidates.Count -eq 0) {
+            $bestScore = -1.0
+            $closest = $null
+            foreach ($w in $pool) {
+                $score = [AutoDict.Native]::Similarity($typed, $w)
+                if ($score -gt $bestScore + 1e-9) { $bestScore = $score; $closest = $w; $candidates = @($w) }
+                elseif ([Math]::Abs($score - $bestScore) -le 1e-9) { $candidates += $w }
+            }
+            if ($bestScore -lt $Threshold) {
+                Write-Log ("No match >= {0}% for '{1}' (closest: '{2}' at {3:N1}%). Field left unchanged." -f $Threshold, $typed, $closest, $bestScore) -Level NOMATCH
+                return
+            }
+            $detail = '{0:N1}% match' -f $bestScore
+        }
+
+        if ($candidates.Count -eq 1) {
+            Complete-Field $typed $candidates[0] $detail
+            return
+        }
+
+        # Tie: let the user pick.
+        Write-Log ("Tie: {0} entries match '{1}': {2}. Choose one in the pop-up." -f $candidates.Count, $typed, (($candidates | ForEach-Object { "'$_'" }) -join ', ')) -Level INFO
+        $choice = Show-Picker -Title 'AutoDict - choose a word' -Words $candidates `
+            -Prompt ("{0} words tie for '{1}'.`nArrows or mouse to move, Enter to choose, Esc to cancel." -f $candidates.Count, $typed)
+        Restore-Focus $targetWindow
+
+        if ($null -eq $choice) {
+            Write-Log 'Selection cancelled. Field left unchanged.' -Level NOMATCH
+            return
+        }
+        Complete-Field $typed $choice ('chosen from {0} tied entries' -f $candidates.Count)
+    }
+}
+
+# ---------------------------------------------------------------------------
+# F4 - search box with live suggestions; Enter replaces the field
+# ---------------------------------------------------------------------------
+function Invoke-SearchReplace {
+    if ($script:Dictionary.Count -eq 0) {
+        Write-Log 'Nothing to search: the dictionary is empty (add words with F2).' -Level NOMATCH
+        return
+    }
+    Invoke-WithClipboardSaved {
+        $targetWindow = [AutoDict.Native]::GetForegroundWindow()
+        $typed = (Get-FieldText).Trim()   # only used for the log
+
+        $choice = Show-Picker -Title 'AutoDict - search' -Words $script:Dictionary.ToArray() -Search `
+            -Prompt "Type to search. Up/Down or mouse to move.`nEnter replaces the field with the highlighted word, Esc cancels."
+        Restore-Focus $targetWindow
+
+        if ($null -eq $choice) {
+            Write-Log 'Search cancelled. Field left unchanged.' -Level NOMATCH
+            return
+        }
+        Complete-Field $typed $choice 'chosen in search'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Shift+F4 - search box to pick an entry to delete
+# ---------------------------------------------------------------------------
+function Invoke-SearchDelete {
+    if ($script:Dictionary.Count -eq 0) {
+        Write-Log 'Nothing to delete: the dictionary is empty.' -Level SKIPPED
+        return
+    }
+    $targetWindow = [AutoDict.Native]::GetForegroundWindow()
+    $choice = Show-Picker -Title 'AutoDict - DELETE an entry' -Words $script:Dictionary.ToArray() -Search `
+        -Prompt "Type to search. Up/Down or mouse to move.`nEnter DELETES the highlighted word, Esc cancels."
+    Restore-Focus $targetWindow
+
+    if ($null -eq $choice) {
+        Write-Log 'Delete cancelled. Dictionary unchanged.' -Level SKIPPED
+        return
+    }
+    if (Remove-Entry $choice) {
+        Write-Log ("Deleted: '{0}'  (dictionary size: {1})" -f $choice, $script:Dictionary.Count) -Level DELETED
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Ctrl+Alt+Q / Q - empty the dictionary and exit
+# ---------------------------------------------------------------------------
+function Invoke-Quit {
+    $count = $script:Dictionary.Count
+    $script:Dictionary.Clear()
+    $script:DictionarySet.Clear()
+    Write-Log ('Dictionary emptied ({0} entries removed). Exiting...' -f $count) -Level RESET
+    $script:Running = $false
+}
+
+# ---------------------------------------------------------------------------
+# Console commands
+# ---------------------------------------------------------------------------
+function Show-Help {
+    Write-Host ''
+    Write-Host '  AutoDict is running. Dictionary is kept in RAM only.' -ForegroundColor White
+    Write-Host '    F2          add the focused field to the dictionary, then press Enter'
+    Write-Host '    Shift+F2    delete the most recently added entry'
+    Write-Host ('    F3          complete/replace the focused field (fuzzy threshold {0}%)' -f $Threshold)
+    Write-Host '    F4          search box with suggestions; Enter replaces the focused field'
+    Write-Host '    Shift+F4    search box to delete an entry'
+    Write-Host '    Ctrl+Alt+C  reset the dictionary to the default words'
+    Write-Host '    Ctrl+Alt+Q  empty the dictionary and exit'
+    Write-Host '  In this window:  C = reset to defaults   L = list   H = help   Q = quit'
+    Write-Host ('  Dictionary entries: {0}   Blocked words: {1}' -f $script:Dictionary.Count, $script:BlockedSet.Count)
+    Write-Host ''
+}
+
+function Show-Dictionary {
+    if ($script:Dictionary.Count -eq 0) {
+        Write-Log 'Dictionary is empty.'
+        return
+    }
+    Write-Log ('Dictionary ({0} entries, oldest first):' -f $script:Dictionary.Count)
+    for ($i = 0; $i -lt $script:Dictionary.Count; $i++) {
+        Write-Host ('    {0,4}. {1}' -f ($i + 1), $script:Dictionary[$i])
+    }
+}
+
+# ReadKey/KeyAvailable do not work in every host (e.g. the ISE); fall back to hotkeys / Ctrl+C.
+$consoleKeys = $true
+try { [void][Console]::KeyAvailable } catch { $consoleKeys = $false }
+
+# ---------------------------------------------------------------------------
+# Hotkeys
+# ---------------------------------------------------------------------------
+$Hotkeys = @(
+    @{ Id = 1; Name = 'F2';         Mods = 0;                       Vk = $VK_F2; Action = { Invoke-AddEntry } }
+    @{ Id = 2; Name = 'Shift+F2';   Mods = $MOD_SHIFT;              Vk = $VK_F2; Action = { Invoke-DeleteLast } }
+    @{ Id = 3; Name = 'F3';         Mods = 0;                       Vk = $VK_F3; Action = { Invoke-Complete } }
+    @{ Id = 4; Name = 'F4';         Mods = 0;                       Vk = $VK_F4; Action = { Invoke-SearchReplace } }
+    @{ Id = 5; Name = 'Shift+F4';   Mods = $MOD_SHIFT;              Vk = $VK_F4; Action = { Invoke-SearchDelete } }
+    @{ Id = 6; Name = 'Ctrl+Alt+C'; Mods = $MOD_CONTROL + $MOD_ALT; Vk = $VK_C;  Action = { Reset-Dictionary } }
+    @{ Id = 7; Name = 'Ctrl+Alt+Q'; Mods = $MOD_CONTROL + $MOD_ALT; Vk = $VK_Q;  Action = { Invoke-Quit } }
+)
+$HotkeyById = @{}
+foreach ($hk in $Hotkeys) { $HotkeyById[$hk.Id] = $hk }
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+$msg = New-Object 'AutoDict.Native+MSG'
+# Make sure this thread has a message queue before registering hotkeys.
+[void][AutoDict.Native]::PeekMessage([ref]$msg, [IntPtr]::Zero, 0, 0, 0)
+
+$registered = @()
+try {
+    foreach ($hk in $Hotkeys) {
+        if (-not [AutoDict.Native]::RegisterHotKey([IntPtr]::Zero, $hk.Id, ($hk.Mods -bor $MOD_NOREPEAT), $hk.Vk)) {
+            $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+            throw ('Could not register {0} (Win32 error {1}). Another program may already be using it.' -f $hk.Name, $err)
+        }
+        $registered += $hk.Id
+    }
+
+    Reset-Dictionary
+    Show-Help
+    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
+        Write-Log 'PowerShell is not in STA mode; the pop-ups may misbehave. Start it with -STA if they do.' -Level WARN
+    }
+    if (-not $consoleKeys) { Write-Log 'This host does not support console keys; use Ctrl+Alt+Q or Ctrl+C to quit.' -Level WARN }
+
+    while ($script:Running) {
+        while ($script:Running -and [AutoDict.Native]::PeekMessage([ref]$msg, [IntPtr]::Zero, $WM_HOTKEY, $WM_HOTKEY, $PM_REMOVE)) {
+            $hk = $HotkeyById[$msg.wParam.ToInt32()]
+            if ($null -eq $hk) { continue }
+            try {
+                & $hk.Action
+            }
+            catch {
+                Write-Log ('{0} failed: {1}' -f $hk.Name, $_.Exception.Message) -Level ERROR
+            }
+        }
+
+        if ($consoleKeys -and $script:Running) {
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if ($key.Modifiers -ne 0) { continue }   # ignore Ctrl+A etc. sent into this window
+                switch ($key.Key) {
+                    'C' { Reset-Dictionary }
+                    'L' { Show-Dictionary }
+                    'H' { Show-Help }
+                    'Q' { Invoke-Quit }
+                }
+            }
+        }
+
+        if ($script:Running) { Start-Sleep -Milliseconds 25 }
+    }
+}
+catch {
+    Write-Log $_.Exception.Message -Level ERROR
+}
+finally {
+    foreach ($id in $registered) { [void][AutoDict.Native]::UnregisterHotKey([IntPtr]::Zero, $id) }
+    $script:Dictionary.Clear()
+    $script:DictionarySet.Clear()
+    Write-Log 'AutoDict stopped.'
+}
