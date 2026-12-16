@@ -129,7 +129,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 # Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
 # Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
 # ---------------------------------------------------------------------------
-$NativeVersion = 4
+$NativeVersion = 5
 $existingType = 'AutoDict.Native' -as [type]
 if ($existingType) {
     $versionField = $existingType.GetField('Version')
@@ -149,7 +149,7 @@ namespace AutoDict
 {
     public static class Native
     {
-        public const int Version = 4;
+        public const int Version = 5;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
@@ -327,6 +327,55 @@ namespace AutoDict
             return prev[b.Length];
         }
 
+        // Character-by-character alignment of `from` -> `to` (case-SENSITIVE).
+        // Costs (doubled to stay whole numbers): same 0, capitals-only change 1,
+        // other change 2, add/remove 2, so "w" pairs with "W" rather than another letter.
+        // One op per aligned column:
+        //   '=' same character      '~' character changed
+        //   '-' removed (only in from)   '+' added (only in to)
+        static int SubCost(char x, char y)
+        {
+            if (x == y) return 0;
+            if (char.ToLowerInvariant(x) == char.ToLowerInvariant(y)) return 1;
+            return 2;
+        }
+
+        public static string Align(string from, string to)
+        {
+            int n = from.Length, m = to.Length;
+            int[,] d = new int[n + 1, m + 1];
+            for (int i = 0; i <= n; i++) d[i, 0] = 2 * i;
+            for (int j = 0; j <= m; j++) d[0, j] = 2 * j;
+            for (int i = 1; i <= n; i++)
+                for (int j = 1; j <= m; j++)
+                    d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 2, d[i, j - 1] + 2), d[i - 1, j - 1] + SubCost(from[i - 1], to[j - 1]));
+
+            // Walk back from the end, preferring same/changed, then removed, then added.
+            System.Text.StringBuilder ops = new System.Text.StringBuilder();
+            int a = n, b = m;
+            while (a > 0 || b > 0)
+            {
+                if (a > 0 && b > 0 && d[a, b] == d[a - 1, b - 1] + SubCost(from[a - 1], to[b - 1]))
+                {
+                    ops.Append(from[a - 1] == to[b - 1] ? '=' : '~');
+                    a--; b--;
+                }
+                else if (a > 0 && d[a, b] == d[a - 1, b] + 2)
+                {
+                    ops.Append('-');
+                    a--;
+                }
+                else
+                {
+                    ops.Append('+');
+                    b--;
+                }
+            }
+            char[] arr = ops.ToString().ToCharArray();
+            Array.Reverse(arr);
+            return new string(arr);
+        }
+
         // Case-insensitive similarity in percent (0-100).
         public static double Similarity(string a, string b)
         {
@@ -453,6 +502,57 @@ function Write-Log {
     }
     $line = '[{0}] [{1,-7}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
     Write-Host $line -ForegroundColor $colors[$Level]
+}
+
+# Colours for the character-level replace log.
+$DiffColors = @{
+    Same    = 'White'      # unchanged character
+    Changed = 'Yellow'     # character changed (shown on both lines)
+    Removed = 'Red'        # only in what you typed
+    Added   = 'Green'      # only in the dictionary word
+    Gap     = 'DarkGray'   # background of the placeholder that keeps the lines aligned
+}
+
+# Two aligned REPLACE lines, coloured character by character:
+#   Replaced : what was typed      (red = removed, yellow = changed)
+#   With     : the dictionary word (green = added,  yellow = changed)
+# A grey block marks where the other line has a character this one does not.
+function Write-ReplaceDiff([string]$From, [string]$To, [string]$Detail) {
+    $ops = [AutoDict.Native]::Align($From, $To)
+    $stamp = Get-Date -Format 'HH:mm:ss'
+
+    foreach ($side in 'From', 'To') {
+        $label = if ($side -eq 'From') { 'Replaced : ' } else { 'With     : ' }
+        $text  = if ($side -eq 'From') { $From } else { $To }
+        Write-Host ('[{0}] [{1,-7}] {2}' -f $stamp, 'REPLACE', $label) -ForegroundColor Magenta -NoNewline
+        Write-Host "'" -ForegroundColor Magenta -NoNewline
+
+        # Build runs of characters that share a colour, then write each run once.
+        $i = 0
+        $run = ''; $runKind = $null
+        $segments = New-Object System.Collections.ArrayList
+        foreach ($op in $ops.ToCharArray()) {
+            $kind = $null; $ch = $null
+            switch ($op) {
+                '=' { $kind = 'Same';    $ch = $text[$i]; $i++ }
+                '~' { $kind = 'Changed'; $ch = $text[$i]; $i++ }
+                '-' { if ($side -eq 'From') { $kind = 'Removed'; $ch = $text[$i]; $i++ } else { $kind = 'Gap'; $ch = ' ' } }
+                '+' { if ($side -eq 'To')   { $kind = 'Added';   $ch = $text[$i]; $i++ } else { $kind = 'Gap'; $ch = ' ' } }
+            }
+            if ($kind -ne $runKind -and $run.Length -gt 0) { [void]$segments.Add(@($runKind, $run)); $run = '' }
+            $runKind = $kind
+            $run += $ch
+        }
+        if ($run.Length -gt 0) { [void]$segments.Add(@($runKind, $run)) }
+
+        foreach ($seg in $segments) {
+            if ($seg[0] -eq 'Gap') { Write-Host $seg[1] -BackgroundColor $DiffColors.Gap -NoNewline }
+            else                   { Write-Host $seg[1] -ForegroundColor $DiffColors[$seg[0]] -NoNewline }
+        }
+
+        if ($side -eq 'To') { Write-Host ("'  ({0})" -f $Detail) -ForegroundColor Magenta }
+        else                { Write-Host "'" -ForegroundColor Magenta }
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -658,9 +758,8 @@ function Complete-Field([string]$Typed, [string]$Word, [string]$Detail, [IntPtr]
         return
     }
     if (Set-FieldText $Word) {
-        # Labels have equal width so the two values line up for easy comparison.
-        Write-Log ("Replaced : '{0}'" -f $Typed) -Level REPLACE
-        Write-Log ("With     : '{0}'  ({1})" -f $Word, $Detail) -Level REPLACE
+        # Aligned lines, coloured per character: green added, red removed, yellow changed.
+        Write-ReplaceDiff $Typed $Word $Detail
         if ($Window -ne [IntPtr]::Zero) {
             $script:JustReplaced = @{ Word = $Word; From = $Typed; Window = $Window; Warned = $false }
         }
@@ -1080,6 +1179,11 @@ function Show-Help {
     Write-Host '    Ctrl+Alt+C  reset the dictionary to the default words'
     Write-Host '    Ctrl+Alt+Q  empty the dictionary and exit'
     Write-Host '  In this window:  C = reset to defaults   L = list   H = help   Q = quit'
+    Write-Host '  Replace log colours: ' -NoNewline
+    Write-Host 'added' -ForegroundColor $DiffColors.Added -NoNewline;     Write-Host ', ' -NoNewline
+    Write-Host 'removed' -ForegroundColor $DiffColors.Removed -NoNewline; Write-Host ', ' -NoNewline
+    Write-Host 'changed' -ForegroundColor $DiffColors.Changed -NoNewline; Write-Host ', ' -NoNewline
+    Write-Host ' ' -BackgroundColor $DiffColors.Gap -NoNewline;          Write-Host ' = no character here'
     Write-Host ('  Dictionary entries: {0}   Blocked words: {1}' -f $script:Dictionary.Count, $script:BlockedSet.Count)
     Write-Host ''
 }
