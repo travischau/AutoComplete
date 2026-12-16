@@ -19,11 +19,12 @@
                     - Several entries tie      : a pop-up list opens; pick one with the
                                                  arrow keys or mouse and press Enter.
                     Every replacement logs what was replaced and what replaced it.
-                    Dates: a date (04/11/2026, 4-11-26, Apr 11 2026, ...) or part of one
-                    ("11/", "04/1") is never matched by similarity. It must match exactly,
-                    or complete to the only entry containing it, with date entries
-                    preferred ("11/" -> "04/11/2026"). Other input never fuzzy-matches
-                    to a date entry.
+                    Dates are month-day-year with / or - (04/11/2026, 4-1-26). A date or
+                    part of one ("11/", "04/1") is never matched by similarity. It must
+                    match exactly, or complete to the only entry containing it, with
+                    date entries preferred ("11/" -> "04/11/2026"). A date inside other
+                    characters ("&01-01-2020:") is matched on the date alone and the
+                    whole field is replaced. Other input never fuzzy-matches a date.
                     Pressing F3 again on a word F3 just put in only shows a warning;
                     press F3 once more to accept it (it then counts as a perfect match).
 
@@ -36,6 +37,9 @@
 
     Blocked words: if F2 tries to add one, or F3 matches one, the field is cleared
     and Enter is pressed instead.
+
+    Exact-only words (e.g. 'n/a', 'unknown'): the exact spelling goes through, but
+    anything that looks like one (n.a, n7a, "n/a )", unkown) is blocked the same way.
 
     Guardrail: if the copied text does not look like a single text field (longer
     than -MaxFieldLength, or it has line breaks or tabs), F2/F3/F4 stop and press
@@ -93,7 +97,12 @@ param(
 
     # Guardrail: by default, copied text with line breaks or tabs is rejected for
     # the same reason. Use this switch if you work in multi-line text boxes.
-    [switch]$AllowMultiline
+    [switch]$AllowMultiline,
+
+    # Exact-only words: how similar (percent, letters only) a word of 4+ letters must
+    # be to an exact-only word to count as a look-alike and be blocked.
+    [ValidateRange(1, 100)]
+    [double]$LookAlikeThreshold = 80
 )
 
 # ===========================================================================
@@ -118,6 +127,24 @@ $BlockedWords = @(
 )
 
 # ===========================================================================
+#  EXACT-ONLY WORDS
+#  These go through ONLY when spelled exactly like this (capitals ignored).
+#  Anything that LOOKS like one of them is blocked instead (field cleared and
+#  Enter pressed), so you do not have to list every bad spelling:
+#    - same letters once spaces, symbols and digits are removed
+#        'n/a'  blocks  n.a  n7a  n/a )  N A  n-a  na
+#    - for words of 4+ letters, also close spellings (see -LookAlikeThreshold)
+#        'unknown'  blocks  unkown  unknwon  unknown!   (swapped letters count as one typo)
+#  F3 on the exact spelling is a perfect match (Enter). F3 can also complete
+#  to these words like dictionary entries ("unkn" -> "unknown").
+#  One word or phrase per line, in single quotes.
+# ===========================================================================
+$ExactOnlyWords = @(
+    'n/a'
+    'unknown'
+)
+
+# ===========================================================================
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
@@ -134,7 +161,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 # Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
 # Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
 # ---------------------------------------------------------------------------
-$NativeVersion = 5
+$NativeVersion = 6
 $existingType = 'AutoDict.Native' -as [type]
 if ($existingType) {
     $versionField = $existingType.GetField('Version')
@@ -154,7 +181,7 @@ namespace AutoDict
 {
     public static class Native
     {
-        public const int Version = 5;
+        public const int Version = 6;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
@@ -381,6 +408,30 @@ namespace AutoDict
             return new string(arr);
         }
 
+        // Like Similarity, but swapping two neighbouring characters counts as ONE edit
+        // ("unknwon" vs "unknown" = 1 edit). Used for exact-only look-alikes.
+        public static double SwapSimilarity(string a, string b)
+        {
+            a = a.ToLowerInvariant();
+            b = b.ToLowerInvariant();
+            int n = a.Length, m = b.Length;
+            int max = Math.Max(n, m);
+            if (max == 0) return 100.0;
+            int[,] d = new int[n + 1, m + 1];
+            for (int i = 0; i <= n; i++) d[i, 0] = i;
+            for (int j = 0; j <= m; j++) d[0, j] = j;
+            for (int i = 1; i <= n; i++)
+                for (int j = 1; j <= m; j++)
+                {
+                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+                    int v = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + cost);
+                    if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1])
+                        v = Math.Min(v, d[i - 2, j - 2] + 1);
+                    d[i, j] = v;
+                }
+            return (1.0 - (double)d[n, m] / max) * 100.0;
+        }
+
         // Case-insensitive similarity in percent (0-100).
         public static double Similarity(string a, string b)
         {
@@ -476,6 +527,17 @@ foreach ($w in $BlockedWords) {
     if ($null -ne $w -and ([string]$w).Trim().Length -gt 0) { [void]$script:BlockedSet.Add(([string]$w).Trim()) }
 }
 
+# Exact-only words, trimmed, duplicates removed (capitals ignored).
+$script:ExactOnly = New-Object 'System.Collections.Generic.List[string]'
+foreach ($w in $ExactOnlyWords) {
+    if ($null -eq $w) { continue }
+    $word = ([string]$w).Trim()
+    if ($word.Length -eq 0) { continue }
+    $dup = $false
+    foreach ($e in $script:ExactOnly) { if ([string]::Equals($e, $word, [System.StringComparison]::OrdinalIgnoreCase)) { $dup = $true } }
+    if (-not $dup) { $script:ExactOnly.Add($word) }
+}
+
 $script:Running = $true
 $script:ClipboardCleared = $false
 
@@ -563,26 +625,60 @@ function Write-ReplaceDiff([string]$From, [string]$To, [string]$Detail) {
 # ---------------------------------------------------------------------------
 # Dictionary helpers
 # ---------------------------------------------------------------------------
-# Is this text a complete date? Covers the usual formats:
-#   04/11/2026  4/11/26  04-11-2026  4.11.26  2026-04-11  2026/4/11
-#   Apr 11, 2026  April 11th 2026  11 April 2026  11-Apr-26  Sat, Apr 11, 2026
-# Numeric dates need sensible parts (day/month 1-31, at least one of them 1-12).
+# Dates are month-day-year with "/" or "-" (the same one both times):
+#   04/11/2026  4/11/26  04-11-2026  4-1-26
+# Month and day: 1 or 2 digits. Year: 2 or 4 digits.
+# The two numbers must be sensible: both 1-31 and at least one of them 1-12.
+$DatePattern = '(\d{1,2})([/\-])(\d{1,2})\2(\d{4}|\d{2})'
+
+function Test-DateParts([string]$First, [string]$Second) {
+    $a = [int]$First; $b = [int]$Second
+    return ($a -ge 1 -and $b -ge 1 -and $a -le 31 -and $b -le 31 -and ($a -le 12 -or $b -le 12))
+}
+
+# Is this text exactly one date, and nothing else?
 function Test-IsDate([string]$Text) {
+    if ($Text.Trim() -notmatch ('^' + $DatePattern + '$')) { return $false }
+    return (Test-DateParts $Matches[1] $Matches[3])
+}
+
+# Find a date inside other characters, e.g. "&01-01-2020:" -> "01-01-2020".
+# Digits right next to it would make it a different number, so they are not allowed.
+# Returns the date only if there is exactly one; otherwise $null.
+function Find-EmbeddedDate([string]$Text) {
+    $found = @()
+    foreach ($m in [regex]::Matches($Text, ('(?<!\d)' + $DatePattern + '(?!\d)'))) {
+        if (Test-DateParts $m.Groups[1].Value $m.Groups[3].Value) { $found += $m.Value }
+    }
+    if ($found.Count -eq 1) { return $found[0] }
+    return $null
+}
+
+# Letters only, lower case: "N/A )" -> "na", "n7a" -> "na".
+function Get-LetterSkeleton([string]$Text) {
+    return ($Text.ToLowerInvariant() -replace '[^\p{L}]', '')
+}
+
+# Check text against the exact-only words.
+# Returns $null (not related to any), or @{ Word = <exact-only word>; Exact = $true|$false }.
+#   Exact = $true  : spelled exactly like it (capitals ignored) -> goes through
+#   Exact = $false : a look-alike -> blocked
+function Find-ExactOnly([string]$Text) {
     $t = $Text.Trim()
-    if ($t -match '^(\d{1,2})([/.\-])(\d{1,2})\2(\d{2}|\d{4})$') {
-        $a = [int]$Matches[1]; $b = [int]$Matches[3]
-        return ($a -ge 1 -and $b -ge 1 -and $a -le 31 -and $b -le 31 -and ($a -le 12 -or $b -le 12))
+    foreach ($w in $script:ExactOnly) {
+        if ([string]::Equals($w, $t, [System.StringComparison]::OrdinalIgnoreCase)) { return @{ Word = $w; Exact = $true } }
     }
-    if ($t -match '^(\d{4})([/.\-])(\d{1,2})\2(\d{1,2})$') {
-        $m = [int]$Matches[3]; $d = [int]$Matches[4]
-        return ($m -ge 1 -and $m -le 12 -and $d -ge 1 -and $d -le 31)
+    $sk = Get-LetterSkeleton $t
+    if ($sk.Length -eq 0) { return $null }   # no letters at all (numbers, dates): never a look-alike
+    foreach ($w in $script:ExactOnly) {
+        $wsk = Get-LetterSkeleton $w
+        if ($wsk.Length -eq 0) { continue }
+        if ($sk -eq $wsk) { return @{ Word = $w; Exact = $false } }
+        if ($wsk.Length -ge 4 -and [AutoDict.Native]::SwapSimilarity($sk, $wsk) -ge $LookAlikeThreshold) {
+            return @{ Word = $w; Exact = $false }
+        }
     }
-    $mon = '(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?)'
-    $day = '([1-9]|[12]\d|3[01]|0[1-9])(st|nd|rd|th)?'
-    $wd  = '((mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+)?'
-    if ($t -match ('^' + $wd + $mon + '\.?\s+' + $day + ',?\s+(\d{2}|\d{4})$')) { return $true }
-    if ($t -match ('^' + $wd + $day + '[\s/.\-]+' + $mon + '\.?,?[\s/.\-]+(\d{2}|\d{4})$')) { return $true }
-    return $false
+    return $null
 }
 
 function Test-Blocked([string]$Word) { return $script:BlockedSet.Contains($Word.Trim()) }
@@ -622,6 +718,7 @@ function Get-MatchPool {
     $pool = New-Object 'System.Collections.Generic.List[string]'
     $pool.AddRange($script:Dictionary)
     foreach ($b in $script:BlockedSet) { if (-not $script:DictionarySet.Contains($b)) { $pool.Add($b) } }
+    foreach ($e in $script:ExactOnly)  { if (-not $script:DictionarySet.Contains($e) -and -not $script:BlockedSet.Contains($e)) { $pool.Add($e) } }
     return , $pool.ToArray()
 }
 
@@ -993,6 +1090,16 @@ function Invoke-AddEntry {
             Write-Log 'Not added: the input field is empty. Enter was not pressed.' -Level SKIPPED
             return   # nothing to save, so nothing to submit
         }
+
+        $exactOnly = Find-ExactOnly $entry
+        if ($null -ne $exactOnly -and $exactOnly.Exact) {
+            Write-Log ("Not added: '{0}' is an exact-only word, which F3 always accepts." -f $exactOnly.Word) -Level SKIPPED
+        }
+        elseif ($null -ne $exactOnly) {
+            Write-Log ("Not added: '{0}' looks like exact-only word '{1}' but is not spelled exactly. Field cleared and Enter pressed." -f $entry, $exactOnly.Word) -Level BLOCKED
+            Clear-FieldAndEnter
+            return
+        }
         elseif (Test-Blocked $entry) {
             Write-Log ("Not added: '{0}' is a blocked word. Field cleared and Enter pressed." -f $entry) -Level BLOCKED
             Clear-FieldAndEnter
@@ -1066,11 +1173,42 @@ function Invoke-Complete {
             Write-Log ("Confirmed '{0}'. Continuing." -f $recent.Word) -Level INFO
         }
 
+        # Exact-only words: the exact spelling goes through, look-alikes are blocked.
+        $exactOnly = Find-ExactOnly $typed
+        if ($null -ne $exactOnly -and $exactOnly.Exact) {
+            if ($exactOnly.Word -cne $typed) { [void](Set-FieldText $exactOnly.Word) }   # use the listed capitals
+            Write-Log ("Perfect match: '{0}' (exact-only word)" -f $exactOnly.Word) -Level PERFECT
+            Send-Enter
+            return
+        }
+        if ($null -ne $exactOnly) {
+            Write-Log ("'{0}' looks like exact-only word '{1}' but is not spelled exactly. Field cleared and Enter pressed." -f $typed, $exactOnly.Word) -Level BLOCKED
+            Clear-FieldAndEnter
+            return
+        }
+
+        # A date surrounded by other characters ("&01-01-2020:"): match on the date
+        # alone, and replace the whole field. $original is what the field really holds.
+        $original = $typed
+        if (-not (Test-IsDate $typed)) {
+            $embedded = Find-EmbeddedDate $typed
+            if ($null -ne $embedded) {
+                Write-Log ("Found date '{0}' in '{1}'; matching on the date only." -f $embedded, $typed) -Level INFO
+                $typed = $embedded
+            }
+        }
+        $extracted = $typed -cne $original
+
         # 1. Exact match (ignoring case)
         foreach ($w in $pool) {
             if ([string]::Equals($w, $typed, [System.StringComparison]::OrdinalIgnoreCase)) {
                 if (Test-Blocked $w) {
-                    Complete-Field $typed $w 'exact match'   # clears the field and presses Enter
+                    Complete-Field $original $w 'exact match'   # clears the field and presses Enter
+                    return
+                }
+                if ($extracted) {
+                    # The date matched exactly, but the field had extra characters: replace it.
+                    Complete-Field $original $w 'date found in the input' $targetWindow
                     return
                 }
                 if ($w -cne $typed) {
@@ -1083,12 +1221,12 @@ function Invoke-Complete {
             }
         }
 
-        # Date-like input: a full date, or part of one ("11/", "04/1", "2026-05").
+        # Date-like input: a full date, or part of one ("11/", "04/1", "1-01-").
         # It is never matched by similarity, only exactly (above) or by "contains"
         # where the match does not start in the middle of a number, and date entries
         # are preferred over other entries.
         $typedIsDate = Test-IsDate $typed
-        $dateLike = $typedIsDate -or ($typed -match '^[\d/.\-]+$' -and $typed -match '[/.\-]' -and $typed -match '\d')
+        $dateLike = $typedIsDate -or ($typed -match '^[\d/\-]+$' -and $typed -match '[/\-]' -and $typed -match '\d')
 
         # 2. Entries that contain the input (ignoring case), best first.
         $candidates = @()
@@ -1144,7 +1282,7 @@ function Invoke-Complete {
         }
 
         if ($candidates.Count -eq 1) {
-            Complete-Field $typed $candidates[0] $detail $targetWindow
+            Complete-Field $original $candidates[0] $detail $targetWindow
             return
         }
 
@@ -1158,7 +1296,7 @@ function Invoke-Complete {
             Write-Log 'Selection cancelled. Field left unchanged.' -Level NOMATCH
             return
         }
-        Complete-Field $typed $choice ('chosen from {0} tied entries' -f $candidates.Count) $targetWindow
+        Complete-Field $original $choice ('chosen from {0} tied entries' -f $candidates.Count) $targetWindow
     }
 }
 
@@ -1246,7 +1384,7 @@ function Show-Help {
     Write-Host 'removed' -ForegroundColor $DiffColors.Removed -NoNewline; Write-Host ', ' -NoNewline
     Write-Host 'changed' -ForegroundColor $DiffColors.Changed -NoNewline; Write-Host ', ' -NoNewline
     Write-Host ' ' -BackgroundColor $DiffColors.Gap -NoNewline;          Write-Host ' = no character here'
-    Write-Host ('  Dictionary entries: {0}   Blocked words: {1}' -f $script:Dictionary.Count, $script:BlockedSet.Count)
+    Write-Host ('  Dictionary entries: {0}   Blocked words: {1}   Exact-only words: {2}' -f $script:Dictionary.Count, $script:BlockedSet.Count, $script:ExactOnly.Count)
     Write-Host ''
 }
 
