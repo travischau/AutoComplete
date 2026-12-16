@@ -5,8 +5,9 @@
 .DESCRIPTION
     While this script is running (hotkeys work in any application):
 
-      F2            Add the whole focused input field to the dictionary (trimmed,
-                    duplicates ignored), then press Enter.
+      F2            Add the highlighted text to the dictionary, or the whole focused
+                    input field if nothing is highlighted (trimmed, duplicates
+                    ignored), then press Enter.
       Shift+F2      Delete the most recently added dictionary entry.
 
       F3            Complete/replace the focused field from the dictionary (ignoring case):
@@ -18,6 +19,8 @@
                     - Several entries tie      : a pop-up list opens; pick one with the
                                                  arrow keys or mouse and press Enter.
                     Every replacement logs what was replaced and what replaced it.
+                    Pressing F3 again on a word F3 just put in only shows a warning;
+                    press F3 once more to accept it (it then counts as a perfect match).
 
       F4            Open a search box that suggests dictionary entries as you type.
                     Enter replaces the focused field with the highlighted entry.
@@ -28,6 +31,10 @@
 
     Blocked words: if F2 tries to add one, or F3 matches one, the field is cleared
     and Enter is pressed instead.
+
+    Guardrail: if the copied text does not look like a single text field (longer
+    than -MaxFieldLength, or it has line breaks or tabs), F2/F3/F4 stop and press
+    nothing. This catches Ctrl+A highlighting a whole page instead of a field.
 
     Edit the DEFAULT WORDS and BLOCKED WORDS lists just below the parameters.
 
@@ -62,16 +69,26 @@ param(
 
     # How long to wait for the target application to put text on the clipboard.
     [ValidateRange(50, 5000)]
-    [int]$ClipboardTimeoutMs = 600,
+    [int]$ClipboardTimeoutMs = 300,
 
     # Small pause between simulated key presses so slower apps keep up.
     [ValidateRange(0, 1000)]
-    [int]$KeyDelayMs = 40,
+    [int]$KeyDelayMs = 20,
 
     # How long to wait after pasting before the clipboard is cleared.
     # Raise this if an app still pastes the wrong text.
     [ValidateRange(50, 5000)]
-    [int]$PasteDelayMs = 300
+    [int]$PasteDelayMs = 150,
+
+    # Guardrail: copied text longer than this is not treated as a text field
+    # (e.g. Ctrl+A highlighted a whole web page). F2/F3/F4 then stop without
+    # pressing anything.
+    [ValidateRange(1, 100000)]
+    [int]$MaxFieldLength = 300,
+
+    # Guardrail: by default, copied text with line breaks or tabs is rejected for
+    # the same reason. Use this switch if you work in multi-line text boxes.
+    [switch]$AllowMultiline
 )
 
 # ===========================================================================
@@ -112,7 +129,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 # Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
 # Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
 # ---------------------------------------------------------------------------
-$NativeVersion = 3
+$NativeVersion = 4
 $existingType = 'AutoDict.Native' -as [type]
 if ($existingType) {
     $versionField = $existingType.GetField('Version')
@@ -132,7 +149,7 @@ namespace AutoDict
 {
     public static class Native
     {
-        public const int Version = 3;
+        public const int Version = 4;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
@@ -237,7 +254,7 @@ namespace AutoDict
             for (int i = 0; i < 20; i++)
             {
                 if (OpenClipboard(IntPtr.Zero)) return true;
-                Thread.Sleep(15);
+                Thread.Sleep(8);
             }
             return false;
         }
@@ -408,6 +425,10 @@ foreach ($w in $BlockedWords) {
 $script:Running = $true
 $script:ClipboardCleared = $false
 
+# The word F3 most recently put into a field (Word, From, Window, Warned), or $null.
+# Used to warn before a second F3 treats that word as a perfect match and presses Enter.
+$script:JustReplaced = $null
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
@@ -485,29 +506,78 @@ function Wait-Keys { if ($KeyDelayMs -gt 0) { Start-Sleep -Milliseconds $KeyDela
 # A held Shift/Ctrl/Alt would turn Ctrl+A into Ctrl+Shift+A etc., so wait (briefly) for release.
 function Wait-ModifiersReleased {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ([AutoDict.Native]::AnyModifierDown() -and $sw.ElapsedMilliseconds -lt 1500) { Start-Sleep -Milliseconds 15 }
+    while ([AutoDict.Native]::AnyModifierDown() -and $sw.ElapsedMilliseconds -lt 750) { Start-Sleep -Milliseconds 8 }
+}
+
+# Guardrail: does copied text look like the contents of a single text field?
+# Returns $null if it does, otherwise a short reason (with a preview) for the log.
+# Catches Ctrl+A selecting a whole page, a document, or a list instead of a field.
+function Test-FieldText([string]$Text) {
+    $problem = $null
+    if ($Text.Length -gt $MaxFieldLength) {
+        $problem = '{0} characters copied (limit {1})' -f $Text.Length, $MaxFieldLength
+    }
+    elseif (-not $AllowMultiline -and $Text -match '[\r\n]') {
+        $problem = '{0} lines copied' -f ($Text -split '\r\n|\r|\n').Count
+    }
+    elseif (-not $AllowMultiline -and $Text -match '\t') {
+        $problem = 'copied text contains tabs'
+    }
+    elseif ($Text -match '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]') {
+        $problem = 'copied text contains control characters'
+    }
+    if ($null -eq $problem) { return $null }
+
+    $preview = ($Text -replace '\s+', ' ').Trim()
+    if ($preview.Length -gt 40) { $preview = $preview.Substring(0, 40) + '...' }
+    return "{0}: '{1}'" -f $problem, $preview
+}
+
+# Log a guardrail stop. Nothing is typed or pressed after this.
+function Write-NotAField([string]$Hotkey, [string]$Problem) {
+    Write-Log ("{0} stopped: that does not look like a text field ({1}). Nothing was pressed. Click into the text field and try again." -f $Hotkey, $Problem) -Level WARN
+}
+
+# Wait for the clipboard to change after a copy. Returns its text ('' if not text),
+# or $null if nothing was copied within the timeout.
+function Wait-ClipboardText([uint32]$Before, [int]$TimeoutMs) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        if ([AutoDict.Native]::ClipboardSequence() -ne $Before) {
+            Start-Sleep -Milliseconds 8
+            $text = [AutoDict.Native]::GetText()
+            if ($null -eq $text) { return '' }
+            return $text
+        }
+        Start-Sleep -Milliseconds 5
+    }
+    return $null
 }
 
 # Select everything in the focused field and copy it. Returns '' for an empty field.
-function Get-FieldText {
+# An empty field copies nothing, so it costs the whole timeout: pass a short one when speed matters.
+function Get-FieldText([int]$TimeoutMs = $ClipboardTimeoutMs) {
     Wait-ModifiersReleased
     $before = [AutoDict.Native]::ClipboardSequence()
 
     [AutoDict.Native]::Chord($VK_CONTROL, $VK_A); Wait-Keys
     [AutoDict.Native]::Chord($VK_CONTROL, $VK_C)
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($sw.ElapsedMilliseconds -lt $ClipboardTimeoutMs) {
-        if ([AutoDict.Native]::ClipboardSequence() -ne $before) {
-            Start-Sleep -Milliseconds 15
-            $text = [AutoDict.Native]::GetText()
-            if ($null -eq $text) { return '' }
-            return $text
-        }
-        Start-Sleep -Milliseconds 10
-    }
+    $text = Wait-ClipboardText $before $TimeoutMs
     # Nothing was copied: most apps copy nothing when the selection is empty.
-    return ''
+    if ($null -eq $text) { return '' }
+    return $text
+}
+
+# Copy only what is currently highlighted (no Ctrl+A).
+# Returns $null when nothing is highlighted: most apps copy nothing then.
+function Get-SelectedText([int]$TimeoutMs = 100) {
+    Wait-ModifiersReleased
+    $before = [AutoDict.Native]::ClipboardSequence()
+    [AutoDict.Native]::Chord($VK_CONTROL, $VK_C)
+    $text = Wait-ClipboardText $before $TimeoutMs
+    if ($null -eq $text -or $text.Trim().Length -eq 0) { return $null }
+    return $text
 }
 
 # Replace the ENTIRE contents of the focused field.
@@ -519,10 +589,10 @@ function Set-FieldText([string]$Text) {
     $ok = $false
     for ($try = 0; $try -lt 5 -and -not $ok; $try++) {
         if ([AutoDict.Native]::SetText($Text)) {
-            Start-Sleep -Milliseconds 10
+            Start-Sleep -Milliseconds 5
             $ok = ([AutoDict.Native]::GetText() -ceq $Text)
         }
-        if (-not $ok) { Start-Sleep -Milliseconds 30 }
+        if (-not $ok) { Start-Sleep -Milliseconds 15 }
     }
     if (-not $ok) {
         Write-Log 'Could not put the word on the clipboard; field was not replaced.' -Level ERROR
@@ -567,16 +637,21 @@ function Invoke-WithClipboardSaved([scriptblock]$Action) {
 }
 
 # Give focus back to the window that was in front before a pop-up.
+# Waits only until that window is really in front again (at most 150 ms).
 function Restore-Focus([IntPtr]$Window) {
-    if ($Window -ne [IntPtr]::Zero) {
-        [void][AutoDict.Native]::SetForegroundWindow($Window)
-        Start-Sleep -Milliseconds 150
+    if ($Window -eq [IntPtr]::Zero) { return }
+    [void][AutoDict.Native]::SetForegroundWindow($Window)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ([AutoDict.Native]::GetForegroundWindow() -ne $Window -and $sw.ElapsedMilliseconds -lt 150) {
+        Start-Sleep -Milliseconds 5
     }
+    Start-Sleep -Milliseconds 15   # let the window give keyboard focus back to its field
 }
 
 # Replace the field with a word and log the before/after on two aligned lines.
 # A blocked word clears the field and presses Enter instead.
-function Complete-Field([string]$Typed, [string]$Word, [string]$Detail) {
+# -Window: when given (F3 only), remember the replacement for the double-F3 warning.
+function Complete-Field([string]$Typed, [string]$Word, [string]$Detail, [IntPtr]$Window = [IntPtr]::Zero) {
     if (Test-Blocked $Word) {
         Write-Log ("'{0}' matched blocked word '{1}'. Field cleared and Enter pressed." -f $Typed, $Word) -Level BLOCKED
         Clear-FieldAndEnter
@@ -586,6 +661,9 @@ function Complete-Field([string]$Typed, [string]$Word, [string]$Detail) {
         # Labels have equal width so the two values line up for easy comparison.
         Write-Log ("Replaced : '{0}'" -f $Typed) -Level REPLACE
         Write-Log ("With     : '{0}'  ({1})" -f $Word, $Detail) -Level REPLACE
+        if ($Window -ne [IntPtr]::Zero) {
+            $script:JustReplaced = @{ Word = $Word; From = $Typed; Window = $Window; Warned = $false }
+        }
     }
 }
 
@@ -601,7 +679,10 @@ function Show-Picker {
         [string]$Title,
         [string]$Prompt,
         [string[]]$Words,
-        [switch]$Search
+        [switch]$Search,
+
+        # Build the window and dispose it without showing it (done once at startup).
+        [switch]$Warmup
     )
 
     $form = New-Object System.Windows.Forms.Form
@@ -747,6 +828,8 @@ function Show-Picker {
         $form.ClientSize  = New-Object System.Drawing.Size($width, $height)
         $form.MinimumSize = New-Object System.Drawing.Size(300, ($form.Height - $form.ClientSize.Height + $label.Height + $extra + 3 * $rowH))
 
+        if ($Warmup) { return $null }
+
         $result = $form.ShowDialog()
         if ($result -eq [System.Windows.Forms.DialogResult]::OK -and $null -ne $list.SelectedItem) {
             return [string]$list.SelectedItem
@@ -763,7 +846,22 @@ function Show-Picker {
 # ---------------------------------------------------------------------------
 function Invoke-AddEntry {
     Invoke-WithClipboardSaved {
-        $entry = (Get-FieldText).Trim()
+        # Highlighted text wins; with nothing highlighted, use the whole field.
+        $selected = Get-SelectedText
+        if ($null -ne $selected) {
+            $entry  = $selected.Trim()
+            $source = 'selection'
+        }
+        else {
+            $entry  = (Get-FieldText).Trim()
+            $source = 'field'
+        }
+
+        $problem = Test-FieldText $entry
+        if ($null -ne $problem) {
+            Write-NotAField 'F2' $problem
+            return   # no Enter: focus may not be in a text field
+        }
 
         if ($entry.Length -eq 0) {
             Write-Log 'Not added: the input field is empty.' -Level SKIPPED
@@ -779,7 +877,7 @@ function Invoke-AddEntry {
         else {
             [void]$script:DictionarySet.Add($entry)
             $script:Dictionary.Add($entry)
-            Write-Log ("Added: '{0}'  (dictionary size: {1})" -f $entry, $script:Dictionary.Count) -Level ADDED
+            Write-Log ("Added: '{0}'  (from {1}; dictionary size: {2})" -f $entry, $source, $script:Dictionary.Count) -Level ADDED
         }
 
         Send-Enter
@@ -814,10 +912,31 @@ function Invoke-Complete {
             return
         }
 
+        $problem = Test-FieldText $typed
+        if ($null -ne $problem) {
+            $script:JustReplaced = $null
+            Write-NotAField 'F3' $problem
+            return
+        }
+
         $pool = Get-MatchPool
         if ($pool.Count -eq 0) {
             Write-Log 'Nothing to complete: the dictionary is empty (add words with F2).' -Level NOMATCH
             return
+        }
+
+        # 0. Was this field just filled in by F3? Warn once instead of submitting it.
+        #    A further F3 on the same word means "I know, carry on".
+        $recent = $script:JustReplaced
+        $script:JustReplaced = $null
+        if ($null -ne $recent -and $recent.Window -eq $targetWindow -and $typed -ceq $recent.Word) {
+            if (-not $recent.Warned) {
+                Write-Log ("'{0}' was just auto-replaced by F3 (you typed '{1}'). Field left as is; press F3 again to accept it and continue." -f $recent.Word, $recent.From) -Level WARN
+                $recent.Warned = $true
+                $script:JustReplaced = $recent
+                return
+            }
+            Write-Log ("Confirmed '{0}'. Continuing." -f $recent.Word) -Level INFO
         }
 
         # 1. Exact match (ignoring case)
@@ -864,7 +983,7 @@ function Invoke-Complete {
         }
 
         if ($candidates.Count -eq 1) {
-            Complete-Field $typed $candidates[0] $detail
+            Complete-Field $typed $candidates[0] $detail $targetWindow
             return
         }
 
@@ -878,7 +997,7 @@ function Invoke-Complete {
             Write-Log 'Selection cancelled. Field left unchanged.' -Level NOMATCH
             return
         }
-        Complete-Field $typed $choice ('chosen from {0} tied entries' -f $candidates.Count)
+        Complete-Field $typed $choice ('chosen from {0} tied entries' -f $candidates.Count) $targetWindow
     }
 }
 
@@ -891,8 +1010,8 @@ function Invoke-SearchReplace {
         return
     }
     Invoke-WithClipboardSaved {
+        # Open the pop-up straight away; nothing is read from the field first.
         $targetWindow = [AutoDict.Native]::GetForegroundWindow()
-        $typed = (Get-FieldText).Trim()   # only used for the log
 
         $choice = Show-Picker -Title 'AutoDict - search' -Words $script:Dictionary.ToArray() -Search `
             -Prompt "Type to search. Up/Down or mouse to move.`nEnter replaces the field with the highlighted word, Esc cancels."
@@ -900,6 +1019,14 @@ function Invoke-SearchReplace {
 
         if ($null -eq $choice) {
             Write-Log 'Search cancelled. Field left unchanged.' -Level NOMATCH
+            return
+        }
+
+        # Old text is only needed for the log, so use a short timeout (an empty field copies nothing).
+        $typed = (Get-FieldText 100).Trim()
+        $problem = Test-FieldText $typed
+        if ($null -ne $problem) {
+            Write-NotAField 'F4' $problem
             return
         }
         Complete-Field $typed $choice 'chosen in search'
@@ -945,7 +1072,7 @@ function Invoke-Quit {
 function Show-Help {
     Write-Host ''
     Write-Host '  AutoDict is running. Dictionary is kept in RAM only.' -ForegroundColor White
-    Write-Host '    F2          add the focused field to the dictionary, then press Enter'
+    Write-Host '    F2          add the highlighted text (or the whole field) to the dictionary, then press Enter'
     Write-Host '    Shift+F2    delete the most recently added entry'
     Write-Host ('    F3          complete/replace the focused field (fuzzy threshold {0}%)' -f $Threshold)
     Write-Host '    F4          search box with suggestions; Enter replaces the focused field'
@@ -1005,6 +1132,14 @@ try {
     }
 
     Reset-Dictionary
+
+    # Load Windows Forms and the matching code now, so the first F3 tie / F4 pop-up opens quickly.
+    try {
+        [void](Show-Picker -Title 'AutoDict' -Prompt 'warm-up' -Words @('warm-up') -Search -Warmup)
+        [void][AutoDict.Native]::RankMatches([string[]]@('warm-up'), 'warm', $Threshold)
+    }
+    catch { }
+
     Show-Help
     if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
         Write-Log 'PowerShell is not in STA mode; the pop-ups may misbehave. Start it with -STA if they do.' -Level WARN
@@ -1015,6 +1150,10 @@ try {
         while ($script:Running -and [AutoDict.Native]::PeekMessage([ref]$msg, [IntPtr]::Zero, $WM_HOTKEY, $WM_HOTKEY, $PM_REMOVE)) {
             $hk = $HotkeyById[$msg.wParam.ToInt32()]
             if ($null -eq $hk) { continue }
+
+            # Any other hotkey ends the "F3 just replaced this" warning state.
+            if ($hk.Id -ne 3) { $script:JustReplaced = $null }
+
             try {
                 & $hk.Action
             }
@@ -1036,7 +1175,7 @@ try {
             }
         }
 
-        if ($script:Running) { Start-Sleep -Milliseconds 25 }
+        if ($script:Running) { Start-Sleep -Milliseconds 12 }
     }
 }
 catch {
