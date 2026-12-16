@@ -7,7 +7,7 @@
 
       F2            Add the highlighted text to the dictionary, or the whole focused
                     input field if nothing is highlighted (trimmed, duplicates
-                    ignored), then press Enter.
+                    ignored), then press Enter. An empty field does not press Enter.
       Shift+F2      Delete the most recently added dictionary entry.
 
       F3            Complete/replace the focused field from the dictionary (ignoring case):
@@ -19,6 +19,11 @@
                     - Several entries tie      : a pop-up list opens; pick one with the
                                                  arrow keys or mouse and press Enter.
                     Every replacement logs what was replaced and what replaced it.
+                    Dates: a date (04/11/2026, 4-11-26, Apr 11 2026, ...) or part of one
+                    ("11/", "04/1") is never matched by similarity. It must match exactly,
+                    or complete to the only entry containing it, with date entries
+                    preferred ("11/" -> "04/11/2026"). Other input never fuzzy-matches
+                    to a date entry.
                     Pressing F3 again on a word F3 just put in only shows a warning;
                     press F3 once more to accept it (it then counts as a perfect match).
 
@@ -558,6 +563,28 @@ function Write-ReplaceDiff([string]$From, [string]$To, [string]$Detail) {
 # ---------------------------------------------------------------------------
 # Dictionary helpers
 # ---------------------------------------------------------------------------
+# Is this text a complete date? Covers the usual formats:
+#   04/11/2026  4/11/26  04-11-2026  4.11.26  2026-04-11  2026/4/11
+#   Apr 11, 2026  April 11th 2026  11 April 2026  11-Apr-26  Sat, Apr 11, 2026
+# Numeric dates need sensible parts (day/month 1-31, at least one of them 1-12).
+function Test-IsDate([string]$Text) {
+    $t = $Text.Trim()
+    if ($t -match '^(\d{1,2})([/.\-])(\d{1,2})\2(\d{2}|\d{4})$') {
+        $a = [int]$Matches[1]; $b = [int]$Matches[3]
+        return ($a -ge 1 -and $b -ge 1 -and $a -le 31 -and $b -le 31 -and ($a -le 12 -or $b -le 12))
+    }
+    if ($t -match '^(\d{4})([/.\-])(\d{1,2})\2(\d{1,2})$') {
+        $m = [int]$Matches[3]; $d = [int]$Matches[4]
+        return ($m -ge 1 -and $m -le 12 -and $d -ge 1 -and $d -le 31)
+    }
+    $mon = '(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|oct(ober)?|nov(ember)?|dec(ember)?)'
+    $day = '([1-9]|[12]\d|3[01]|0[1-9])(st|nd|rd|th)?'
+    $wd  = '((mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s+)?'
+    if ($t -match ('^' + $wd + $mon + '\.?\s+' + $day + ',?\s+(\d{2}|\d{4})$')) { return $true }
+    if ($t -match ('^' + $wd + $day + '[\s/.\-]+' + $mon + '\.?,?[\s/.\-]+(\d{2}|\d{4})$')) { return $true }
+    return $false
+}
+
 function Test-Blocked([string]$Word) { return $script:BlockedSet.Contains($Word.Trim()) }
 
 function Find-Entry([string]$Word) {
@@ -963,7 +990,8 @@ function Invoke-AddEntry {
         }
 
         if ($entry.Length -eq 0) {
-            Write-Log 'Not added: the input field is empty.' -Level SKIPPED
+            Write-Log 'Not added: the input field is empty. Enter was not pressed.' -Level SKIPPED
+            return   # nothing to save, so nothing to submit
         }
         elseif (Test-Blocked $entry) {
             Write-Log ("Not added: '{0}' is a blocked word. Field cleared and Enter pressed." -f $entry) -Level BLOCKED
@@ -1055,24 +1083,58 @@ function Invoke-Complete {
             }
         }
 
+        # Date-like input: a full date, or part of one ("11/", "04/1", "2026-05").
+        # It is never matched by similarity, only exactly (above) or by "contains"
+        # where the match does not start in the middle of a number, and date entries
+        # are preferred over other entries.
+        $typedIsDate = Test-IsDate $typed
+        $dateLike = $typedIsDate -or ($typed -match '^[\d/.\-]+$' -and $typed -match '[/.\-]' -and $typed -match '\d')
+
         # 2. Entries that contain the input (ignoring case), best first.
         $candidates = @()
         foreach ($w in $pool) {
-            if ($w.IndexOf($typed, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $candidates += $w }
+            $idx = $w.IndexOf($typed, [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $dateLike) {
+                if ($idx -ge 0) { $candidates += $w }
+                continue
+            }
+            # Date-like input starting with a digit: at least one occurrence must not be
+            # preceded by a digit (so "4/11/2026" does not match inside "14/11/2026").
+            $startsWithDigit = [char]::IsDigit($typed[0])
+            while ($idx -ge 0) {
+                if (-not $startsWithDigit -or $idx -eq 0 -or -not [char]::IsDigit($w[$idx - 1])) { $candidates += $w; break }
+                $idx = $w.IndexOf($typed, $idx + 1, [System.StringComparison]::OrdinalIgnoreCase)
+            }
         }
-        $detail = 'only entry containing it'
+        $onlyDates = $false
+        if ($dateLike -and $candidates.Count -gt 0) {
+            $dates = @($candidates | Where-Object { Test-IsDate $_ })
+            if ($dates.Count -gt 0) { $candidates = $dates; $onlyDates = $true }
+        }
+        if ($dateLike -and $candidates.Count -eq 0) {
+            $kind = if ($typedIsDate) { 'is a date' } else { 'looks like part of a date' }
+            Write-Log ("'{0}' {1}, so it must match exactly or be part of an entry; nothing matches. Field left unchanged." -f $typed, $kind) -Level NOMATCH
+            return
+        }
+        $detail = if ($onlyDates) { 'only date containing it' } else { 'only entry containing it' }
         if ($candidates.Count -gt 1) {
             $candidates = @([AutoDict.Native]::RankMatches([string[]]$candidates, $typed, 0))
         }
 
         # 3. Nothing contains it: the most similar entries at or above the threshold.
+        #    Dates are never matched by similarity: they have to match exactly or by "contains".
         if ($candidates.Count -eq 0) {
             $bestScore = -1.0
             $closest = $null
             foreach ($w in $pool) {
+                if (Test-IsDate $w) { continue }
                 $score = [AutoDict.Native]::Similarity($typed, $w)
                 if ($score -gt $bestScore + 1e-9) { $bestScore = $score; $closest = $w; $candidates = @($w) }
                 elseif ([Math]::Abs($score - $bestScore) -le 1e-9) { $candidates += $w }
+            }
+            if ($null -eq $closest) {
+                Write-Log ("No match for '{0}' (the only entries are dates, which need an exact or partial match). Field left unchanged." -f $typed) -Level NOMATCH
+                return
             }
             if ($bestScore -lt $Threshold) {
                 Write-Log ("No match >= {0}% for '{1}' (closest: '{2}' at {3:N1}%). Field left unchanged." -f $Threshold, $typed, $closest, $bestScore) -Level NOMATCH
