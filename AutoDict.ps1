@@ -1072,12 +1072,10 @@ function Invoke-AddEntry {
         # Highlighted text wins; with nothing highlighted, use the whole field.
         $selected = Get-SelectedText
         if ($null -ne $selected) {
-            $entry  = $selected.Trim()
-            $source = 'selection'
+            $entry = $selected.Trim()
         }
         else {
-            $entry  = (Get-FieldText).Trim()
-            $source = 'field'
+            $entry = (Get-FieldText).Trim()
         }
 
         $problem = Test-FieldText $entry
@@ -1111,7 +1109,7 @@ function Invoke-AddEntry {
         else {
             [void]$script:DictionarySet.Add($entry)
             $script:Dictionary.Add($entry)
-            Write-Log ("Added: '{0}'  (from {1}; dictionary size: {2})" -f $entry, $source, $script:Dictionary.Count) -Level ADDED
+            Write-Log ("Added: '{0}'  ({1} characters; dictionary size: {2})" -f $entry, $entry.Length, $script:Dictionary.Count) -Level ADDED
         }
 
         Send-Enter
