@@ -585,6 +585,10 @@ $DiffColors = @{
 #   With     : the dictionary word (green = added,  yellow = changed)
 # A grey block marks where the other line has a character this one does not.
 function Write-ReplaceDiff([string]$From, [string]$To, [string]$Detail) {
+    # Shown in capitals (display only; the field gets the real text). Compared in
+    # capitals too, so differences that are only capitals are not highlighted.
+    $From = $From.ToUpperInvariant()
+    $To   = $To.ToUpperInvariant()
     $ops = [AutoDict.Native]::Align($From, $To)
     $stamp = Get-Date -Format 'HH:mm:ss'
 
@@ -1109,7 +1113,8 @@ function Invoke-AddEntry {
         else {
             [void]$script:DictionarySet.Add($entry)
             $script:Dictionary.Add($entry)
-            Write-Log ("Added: '{0}'  ({1} characters; dictionary size: {2})" -f $entry, $entry.Length, $script:Dictionary.Count) -Level ADDED
+            # Shown in capitals (display only; the dictionary keeps the real text).
+            Write-Log ("Added: '{0}'  ({1} characters; dictionary size: {2})" -f $entry.ToUpperInvariant(), $entry.Length, $script:Dictionary.Count) -Level ADDED
         }
 
         Send-Enter
