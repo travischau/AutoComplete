@@ -574,7 +574,7 @@ function Write-Log {
 # Colours for the character-level replace log.
 $DiffColors = @{
     Same    = 'White'      # unchanged character
-    Changed = 'Yellow'     # character changed (shown on both lines)
+    Changed = 'DarkYellow' # character changed (shown on both lines)
     Removed = 'Red'        # only in what you typed
     Added   = 'Green'      # only in the dictionary word
     Gap     = 'DarkGray'   # background of the placeholder that keeps the lines aligned
@@ -829,7 +829,7 @@ function Set-FieldText([string]$Text) {
 
     [AutoDict.Native]::Chord($VK_CONTROL, $VK_A); Wait-Keys
     [AutoDict.Native]::Chord($VK_CONTROL, $VK_V)
-    Start-Sleep -Milliseconds $PasteDelayMs   # let the target app finish pasting
+    Start-Sleep -Milliseconds $PasteDelayMs   # let the target app finish pasting before clearing
 
     [void][AutoDict.Native]::SetText('')      # clear the clipboard
     $script:ClipboardCleared = $true
@@ -1166,7 +1166,7 @@ function Invoke-Complete {
         #    A further F3 on the same word means "I know, carry on".
         $recent = $script:JustReplaced
         $script:JustReplaced = $null
-        if ($null -ne $recent -and $recent.Window -eq $targetWindow -and $typed -ceq $recent.Word) {
+        if ($null -ne $recent -and $recent.Window -eq $targetWindow -and $typed -eq $recent.Word) {
             if (-not $recent.Warned) {
                 Write-Log ("'{0}' was just auto-replaced by F3 (you typed '{1}'). Field left as is; press F3 again to accept it and continue." -f $recent.Word, $recent.From) -Level WARN
                 $recent.Warned = $true
@@ -1179,7 +1179,7 @@ function Invoke-Complete {
         # Exact-only words: the exact spelling goes through, look-alikes are blocked.
         $exactOnly = Find-ExactOnly $typed
         if ($null -ne $exactOnly -and $exactOnly.Exact) {
-            if ($exactOnly.Word -cne $typed) { [void](Set-FieldText $exactOnly.Word) }   # use the listed capitals
+            # Capitals do not matter: the field is left exactly as typed.
             Write-Log ("Perfect match: '{0}' (exact-only word)" -f $exactOnly.Word) -Level PERFECT
             Send-Enter
             return
@@ -1214,10 +1214,7 @@ function Invoke-Complete {
                     Complete-Field $original $w 'date found in the input' $targetWindow
                     return
                 }
-                if ($w -cne $typed) {
-                    # Same word, different casing: use the dictionary's casing.
-                    [void](Set-FieldText $w)
-                }
+                # Capitals do not matter: the field is left exactly as typed.
                 Write-Log ("Perfect match: '{0}'" -f $w) -Level PERFECT
                 Send-Enter
                 return
