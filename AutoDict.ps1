@@ -8,6 +8,8 @@
       F2            Add the highlighted text to the dictionary, or the whole focused
                     input field if nothing is highlighted (trimmed, duplicates
                     ignored), then press Enter. An empty field does not press Enter.
+                    A phone number (1234567890, 123-456-7890 or (123)456-7890) is
+                    saved in all three formats; deleting one deletes all three.
       Shift+F2      Delete the most recently added dictionary entry.
 
       F3            Complete/replace the focused field from the dictionary (ignoring case):
@@ -694,12 +696,34 @@ function Find-Entry([string]$Word) {
     return $null
 }
 
+# Phone numbers: 10 digits written as 1234567890, 123-456-7890 or (123)456-7890.
+# Returns all three formats if the text is one of them, otherwise $null.
+# Saving any one format saves all three, and deleting one deletes all three.
+function Get-PhoneFormats([string]$Text) {
+    $t = $Text.Trim()
+    if ($t -match '^(\d{3})(\d{3})(\d{4})$' -or
+        $t -match '^(\d{3})-(\d{3})-(\d{4})$' -or
+        $t -match '^\((\d{3})\)(\d{3})-(\d{4})$') {
+        $a = $Matches[1]; $b = $Matches[2]; $c = $Matches[3]
+        return @(('{0}{1}{2}' -f $a, $b, $c), ('{0}-{1}-{2}' -f $a, $b, $c), ('({0}){1}-{2}' -f $a, $b, $c))
+    }
+    return $null
+}
+
+# Remove an entry (all three formats for a phone number).
+# Returns the entries actually removed (empty if none).
 function Remove-Entry([string]$Word) {
-    $existing = Find-Entry $Word
-    if ($null -eq $existing) { return $false }
-    [void]$script:Dictionary.Remove($existing)
-    [void]$script:DictionarySet.Remove($existing)
-    return $true
+    $targets = Get-PhoneFormats $Word
+    if ($null -eq $targets) { $targets = @($Word) }
+    $removed = @()
+    foreach ($t in $targets) {
+        $existing = Find-Entry $t
+        if ($null -eq $existing) { continue }
+        [void]$script:Dictionary.Remove($existing)
+        [void]$script:DictionarySet.Remove($existing)
+        $removed += $existing
+    }
+    return $removed
 }
 
 # Empty the dictionary and load the default words.
@@ -712,9 +736,11 @@ function Reset-Dictionary {
         $word = ([string]$w).Trim()
         if ($word.Length -eq 0) { continue }
         if (Test-Blocked $word) { Write-Log ("Default word '{0}' is also a blocked word; skipped." -f $word) -Level WARN; continue }
-        if ($script:DictionarySet.Add($word)) { $script:Dictionary.Add($word) }
+        $forms = Get-PhoneFormats $word
+        if ($null -eq $forms) { $forms = @($word) }
+        foreach ($f in $forms) { if ($script:DictionarySet.Add($f)) { $script:Dictionary.Add($f) } }
     }
-    Write-Log ('Dictionary reset: {0} removed, {1} default word(s) loaded.' -f $removed, $script:Dictionary.Count) -Level RESET
+    Write-Log ('Dictionary reset: {0} removed, {1} entries loaded from the default words.' -f $removed, $script:Dictionary.Count) -Level RESET
 }
 
 # Everything F3 can match against: the dictionary plus blocked words.
@@ -1107,6 +1133,21 @@ function Invoke-AddEntry {
             Clear-FieldAndEnter
             return
         }
+        elseif ($null -ne ($phone = Get-PhoneFormats $entry)) {
+            # Phone number: save all three formats so they are interchangeable.
+            $added = @(); $had = @()
+            foreach ($f in $phone) {
+                if ($script:DictionarySet.Add($f)) { $script:Dictionary.Add($f); $added += $f } else { $had += $f }
+            }
+            if ($added.Count -eq 0) {
+                Write-Log ("Not added: phone number '{0}' is already in the dictionary in all 3 formats." -f $entry) -Level SKIPPED
+            }
+            else {
+                $list = ($added | ForEach-Object { "'$_'" }) -join ', '
+                $note = if ($had.Count -gt 0) { '; already had ' + (($had | ForEach-Object { "'$_'" }) -join ', ') } else { '' }
+                Write-Log ("Added phone number: {0}  ({1} format(s){2}; dictionary size: {3})" -f $list, $added.Count, $note, $script:Dictionary.Count) -Level ADDED
+            }
+        }
         elseif ($script:DictionarySet.Contains($entry)) {
             Write-Log ("Not added: '{0}' is already in the dictionary (as '{1}')." -f $entry, (Find-Entry $entry)) -Level SKIPPED
         }
@@ -1130,9 +1171,8 @@ function Invoke-DeleteLast {
         return
     }
     $last = $script:Dictionary[$script:Dictionary.Count - 1]
-    $script:Dictionary.RemoveAt($script:Dictionary.Count - 1)
-    [void]$script:DictionarySet.Remove($last)
-    Write-Log ("Deleted last added entry: '{0}'  (dictionary size: {1})" -f $last, $script:Dictionary.Count) -Level DELETED
+    $removed = @(Remove-Entry $last)   # a phone number takes all three formats with it
+    Write-Log ("Deleted last added entry: {0}  (dictionary size: {1})" -f (($removed | ForEach-Object { "'$_'" }) -join ', '), $script:Dictionary.Count) -Level DELETED
 }
 
 # ---------------------------------------------------------------------------
@@ -1349,8 +1389,9 @@ function Invoke-SearchDelete {
         Write-Log 'Delete cancelled. Dictionary unchanged.' -Level SKIPPED
         return
     }
-    if (Remove-Entry $choice) {
-        Write-Log ("Deleted: '{0}'  (dictionary size: {1})" -f $choice, $script:Dictionary.Count) -Level DELETED
+    $removed = @(Remove-Entry $choice)   # a phone number takes all three formats with it
+    if ($removed.Count -gt 0) {
+        Write-Log ("Deleted: {0}  (dictionary size: {1})" -f (($removed | ForEach-Object { "'$_'" }) -join ', '), $script:Dictionary.Count) -Level DELETED
     }
 }
 
