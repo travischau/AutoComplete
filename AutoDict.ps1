@@ -137,8 +137,9 @@ $BlockedWords = @(
 #        'n/a'  blocks  n.a  n7a  n/a )  N A  n-a  na
 #    - for words of 4+ letters, also close spellings (see -LookAlikeThreshold)
 #        'unknown'  blocks  unkown  unknwon  unknown!   (swapped letters count as one typo)
-#  F3 on the exact spelling is a perfect match (Enter). F3 can also complete
-#  to these words like dictionary entries ("unkn" -> "unknown").
+#    - anything F3 would otherwise complete or correct to one of them
+#        'n/a'  blocks  n/aa  n/b  n/
+#  F3 on the exact spelling is a perfect match (Enter).
 #  One word or phrase per line, in single quotes.
 # ===========================================================================
 $ExactOnlyWords = @(
@@ -908,6 +909,14 @@ function Restore-Focus([IntPtr]$Window) {
 function Complete-Field([string]$Typed, [string]$Word, [string]$Detail, [IntPtr]$Window = [IntPtr]::Zero) {
     if (Test-Blocked $Word) {
         Write-Log ("'{0}' matched blocked word '{1}'. Field cleared and Enter pressed." -f $Typed, $Word) -Level BLOCKED
+        Clear-FieldAndEnter
+        return
+    }
+    # Exact-only words are never completed or corrected to: only the exact spelling
+    # counts (handled before this), so any other way of reaching one is blocked.
+    $exactOnly = Find-ExactOnly $Word
+    if ($null -ne $exactOnly -and $exactOnly.Exact -and -not [string]::Equals($Typed.Trim(), $Word, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Log ("'{0}' matched exact-only word '{1}' but is not spelled exactly. Field cleared and Enter pressed." -f $Typed, $exactOnly.Word) -Level BLOCKED
         Clear-FieldAndEnter
         return
     }
