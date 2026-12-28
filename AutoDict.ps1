@@ -31,8 +31,6 @@
                     press F3 once more to accept it (it then counts as a perfect match).
 
       F4            Open a search box that suggests dictionary entries as you type.
-                    Like Excel, the rest of the best word is filled in and highlighted
-                    as you type; keep typing to replace it, Backspace to remove it.
                     Enter replaces the focused field with the highlighted entry.
       Shift+F4      Open a search box to pick a dictionary entry to DELETE.
 
@@ -936,10 +934,6 @@ function Show-Picker {
         [string[]]$Words,
         [switch]$Search,
 
-        # Search box only: Excel-style typing. The rest of the best word is filled in
-        # and highlighted as you type; typing more replaces it, Backspace removes it.
-        [switch]$Inline,
-
         # Build the window and dispose it without showing it (done once at startup).
         [switch]$Warmup
     )
@@ -953,9 +947,7 @@ function Show-Picker {
         $form.ShowInTaskbar   = $false
         $form.MinimizeBox     = $false
         $form.MaximizeBox     = $false
-        # Busy: set while the box text is changed by code (not by typing).
-        # NoFill: the last key was Backspace/Delete, so do not fill in a suggestion.
-        $form.Tag             = @{ Words = $Words; Threshold = $Threshold; Inline = [bool]$Inline; Busy = $false; NoFill = $false }
+        $form.Tag             = @{ Words = $Words; Threshold = $Threshold }
 
         $font = New-Object System.Drawing.Font('Segoe UI', 11)
 
@@ -988,34 +980,13 @@ function Show-Picker {
             $box.add_TextChanged({
                 param($sender, $e)
                 $f = $sender.FindForm()
-                if ($f.Tag.Busy) { return }   # our own fill-in below, not typing
                 $l = $f.Controls['list']
-                $typed = $sender.Text
-                $matches_ = @([AutoDict.Native]::RankMatches($f.Tag.Words, $typed, $f.Tag.Threshold))
+                $matches_ = [AutoDict.Native]::RankMatches($f.Tag.Words, $sender.Text, $f.Tag.Threshold)
                 $l.BeginUpdate()
                 $l.Items.Clear()
                 foreach ($m in $matches_) { [void]$l.Items.Add($m) }
                 if ($l.Items.Count -gt 0) { $l.SelectedIndex = 0 }
                 $l.EndUpdate()
-
-                # Excel-style fill-in: if the top suggestion STARTS with what was typed,
-                # add the rest of it after the caret and highlight that part. Only when
-                # typing at the end, and not right after Backspace/Delete.
-                $noFill = $f.Tag.NoFill
-                $f.Tag.NoFill = $false
-                if ($f.Tag.Inline -and -not $noFill -and $typed.Length -gt 0 -and
-                    $sender.SelectionStart -eq $typed.Length -and $matches_.Count -gt 0) {
-                    $top = [string]$matches_[0]
-                    if ($top.Length -gt $typed.Length -and $top.StartsWith($typed, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $f.Tag.Busy = $true
-                        try {
-                            $sender.Text = $typed + $top.Substring($typed.Length)   # keep your capitals for the typed part
-                            $sender.SelectionStart  = $typed.Length
-                            $sender.SelectionLength = $top.Length - $typed.Length
-                        }
-                        finally { $f.Tag.Busy = $false }
-                    }
-                }
             })
 
             # Keep typing in the box while arrows/Page keys move the list highlight.
@@ -1024,9 +995,6 @@ function Show-Picker {
                 $f = $sender.FindForm()
                 $l = $f.Controls['list']
                 $k = $e.KeyCode
-                if ($k -eq [System.Windows.Forms.Keys]::Back -or $k -eq [System.Windows.Forms.Keys]::Delete) {
-                    $f.Tag.NoFill = $true   # Backspace/Delete removes the filled-in part; do not fill it back
-                }
                 $step = 0
                 if     ($k -eq [System.Windows.Forms.Keys]::Down)     { $step = 1 }
                 elseif ($k -eq [System.Windows.Forms.Keys]::Up)       { $step = -1 }
@@ -1384,8 +1352,8 @@ function Invoke-SearchReplace {
         # Open the pop-up straight away; nothing is read from the field first.
         $targetWindow = [AutoDict.Native]::GetForegroundWindow()
 
-        $choice = Show-Picker -Title 'AutoDict - search' -Words $script:Dictionary.ToArray() -Search -Inline `
-            -Prompt "Type to search; the best word is filled in as you type (Backspace removes it).`nUp/Down or mouse to move. Enter replaces the field with the highlighted word, Esc cancels."
+        $choice = Show-Picker -Title 'AutoDict - search' -Words $script:Dictionary.ToArray() -Search `
+            -Prompt "Type to search. Up/Down or mouse to move.`nEnter replaces the field with the highlighted word, Esc cancels."
         Restore-Focus $targetWindow
 
         if ($null -eq $choice) {
