@@ -17,7 +17,7 @@
                     - One entry contains it    : replace the ENTIRE field with that entry
                                                  (e.g. "pl" -> "application").
                     - No entry contains it     : replace with the most similar entry
-                                                 if it is >= 65% similar (typo correction).
+                                                 if it is >= 60% similar (typo correction).
                     - Several entries tie      : a pop-up list opens; pick one with the
                                                  arrow keys or mouse and press Enter.
                     Every replacement logs what was replaced and what replaced it.
@@ -36,11 +36,12 @@
 
       Ctrl+Alt+C    Reset the dictionary to the default words.
       Ctrl+Alt+Q    Empty the dictionary and exit.
-      Ctrl+Alt+A    Auto mode on/off. About once a second, while you are not typing,
+      Ctrl+Alt+A    Auto mode on/off. Every 0.3 s (-AutoIntervalMs), while you are not typing,
                     F3 runs on the focused field of the window it was turned on in.
                     Perfect matches and blocked words press Enter and it goes on to the
                     next field; anything else pauses: F3 accepts a replaced word, and an
-                    empty field waits for Enter, F2 or F3.
+                    empty field waits for Enter, F2 or F3. Clearing the dictionary
+                    (Ctrl+Alt+C or C) also turns auto mode off.
 
     Blocked words: if F2 tries to add one, or F3 matches one, the field is cleared
     and Enter is pressed instead.
@@ -67,7 +68,7 @@
     Works with Windows PowerShell 3.0 - 5.1 and PowerShell 7+ (Windows only).
 
 .PARAMETER Threshold
-    Minimum similarity (percent) for a fuzzy match. Default 65.
+    Minimum similarity (percent) for a fuzzy match. Default 60.
 
 .EXAMPLE
     AutoDict.cmd
@@ -81,7 +82,7 @@
 [CmdletBinding()]
 param(
     [ValidateRange(0, 100)]
-    [double]$Threshold = 65,
+    [double]$Threshold = 60,
 
     # How long to wait for the target application to put text on the clipboard.
     [ValidateRange(50, 5000)]
@@ -114,9 +115,9 @@ param(
     # Auto mode (Ctrl+Alt+A): how often it checks the field, and how long the keyboard
     # and mouse must have been idle first (so it never acts while you are typing).
     [ValidateRange(200, 60000)]
-    [int]$AutoIntervalMs = 1000,
+    [int]$AutoIntervalMs = 300,
     [ValidateRange(200, 60000)]
-    [int]$AutoIdleMs = 1000
+    [int]$AutoIdleMs = 200
 )
 
 # ===========================================================================
@@ -780,6 +781,12 @@ function Remove-Entry([string]$Word) {
 
 # Empty the dictionary and load the default words.
 function Reset-Dictionary {
+    # Clearing the dictionary also stops auto mode.
+    if ($script:Auto.On) {
+        $script:Auto.On     = $false
+        $script:Auto.Paused = $false
+        Write-Log 'Auto mode OFF (dictionary cleared).' -Level AUTO
+    }
     $removed = $script:Dictionary.Count
     $script:Dictionary.Clear()
     $script:DictionarySet.Clear()
@@ -1480,10 +1487,10 @@ function Invoke-Quit {
 
 # ---------------------------------------------------------------------------
 # Ctrl+Alt+A - auto mode
-#   About once a second, while you are not typing, run F3 on the focused field of
-#   the window auto mode was turned on in. The second after each Enter gives the
-#   app time to move on to the next field.
-#     Perfect match           -> Enter, then the next field a second later
+#   Every -AutoIntervalMs (300 ms), once you have not typed for -AutoIdleMs (200 ms),
+#   run F3 on the focused field of the window auto mode was turned on in. The wait
+#   after each Enter gives the app time to move on to the next field.
+#     Perfect match           -> Enter, then the next field after the wait
 #     Blocked / look-alike    -> field cleared + Enter, then the same
 #     Anything else           -> pause and wait for you:
 #        replaced : F3 accepts it (Enter), or press Enter yourself
@@ -1595,7 +1602,7 @@ function Show-Help {
     Write-Host '    Shift+F4    search box to delete an entry'
     Write-Host '    Ctrl+Alt+C  reset the dictionary to the default words'
     Write-Host '    Ctrl+Alt+Q  empty the dictionary and exit'
-    Write-Host '    Ctrl+Alt+A  auto mode on/off: runs F3 about every second while you are idle'
+    Write-Host '    Ctrl+Alt+A  auto mode on/off: runs F3 every 0.3 s while you are idle'
     Write-Host '  In this window:  C = reset to defaults   L = list   H = help   Q = quit'
     Write-Host '  Replace log colours: ' -NoNewline
     Write-Host 'added' -ForegroundColor $DiffColors.Added -NoNewline;     Write-Host ', ' -NoNewline
