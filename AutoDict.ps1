@@ -36,6 +36,11 @@
 
       Ctrl+Alt+C    Reset the dictionary to the default words.
       Ctrl+Alt+Q    Empty the dictionary and exit.
+      Ctrl+Alt+A    Auto mode on/off. About once a second, while you are not typing,
+                    F3 runs on the focused field of the window it was turned on in.
+                    Perfect matches and blocked words press Enter and it goes on to the
+                    next field; anything else pauses: F3 accepts a replaced word, and an
+                    empty field waits for Enter, F2 or F3.
 
     Blocked words: if F2 tries to add one, or F3 matches one, the field is cleared
     and Enter is pressed instead.
@@ -104,7 +109,14 @@ param(
     # Exact-only words: how similar (percent, letters only) a word of 4+ letters must
     # be to an exact-only word to count as a look-alike and be blocked.
     [ValidateRange(1, 100)]
-    [double]$LookAlikeThreshold = 80
+    [double]$LookAlikeThreshold = 80,
+
+    # Auto mode (Ctrl+Alt+A): how often it checks the field, and how long the keyboard
+    # and mouse must have been idle first (so it never acts while you are typing).
+    [ValidateRange(200, 60000)]
+    [int]$AutoIntervalMs = 1000,
+    [ValidateRange(200, 60000)]
+    [int]$AutoIdleMs = 1000
 )
 
 # ===========================================================================
@@ -164,7 +176,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 # Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
 # Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
 # ---------------------------------------------------------------------------
-$NativeVersion = 6
+$NativeVersion = 7
 $existingType = 'AutoDict.Native' -as [type]
 if ($existingType) {
     $versionField = $existingType.GetField('Version')
@@ -184,7 +196,7 @@ namespace AutoDict
 {
     public static class Native
     {
-        public const int Version = 6;
+        public const int Version = 7;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
@@ -258,6 +270,27 @@ namespace AutoDict
             Key(vk, false);
             Key(vk, true);
             Key(modifier, true);
+        }
+
+        // ---- idle time / key state (auto mode) ----
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        // Milliseconds since the last keyboard or mouse input (any app, including ours).
+        public static uint IdleMilliseconds()
+        {
+            LASTINPUTINFO info = new LASTINPUTINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            if (!GetLastInputInfo(ref info)) return 0;
+            return unchecked((uint)Environment.TickCount - info.dwTime);
+        }
+
+        public static bool IsKeyDown(int vk)
+        {
+            return (GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
         // True while Shift, Ctrl, Alt or a Windows key is physically held down.
@@ -548,13 +581,30 @@ $script:ClipboardCleared = $false
 # Used to warn before a second F3 treats that word as a perfect match and presses Enter.
 $script:JustReplaced = $null
 
+# How the last F3 run ended, for auto mode:
+#   Perfect, Blocked (cleared + Enter), Replaced, Empty, NoMatch, NotAField,
+#   Cancelled (tie pop-up), Warned (double-F3 warning), Error.
+$script:F3Outcome = 'NoMatch'
+
+# Auto mode state (Ctrl+Alt+A).
+$script:Auto = @{
+    On           = $false
+    Window       = [IntPtr]::Zero   # the window auto mode is locked to
+    Paused       = $false
+    Reason       = ''
+    EnterWasDown = $false           # to spot a NEW Enter press while paused
+    LastTick     = 0                # ms on $script:AutoClock
+    Away         = $false           # another window is in front (logged once)
+}
+$script:AutoClock = [System.Diagnostics.Stopwatch]::StartNew()
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 function Write-Log {
     param(
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Message,
-        [ValidateSet('INFO', 'ADDED', 'SKIPPED', 'DELETED', 'BLOCKED', 'RESET', 'PERFECT', 'REPLACE', 'NOMATCH', 'WARN', 'ERROR')]
+        [ValidateSet('INFO', 'ADDED', 'SKIPPED', 'DELETED', 'BLOCKED', 'RESET', 'PERFECT', 'REPLACE', 'NOMATCH', 'WARN', 'ERROR', 'AUTO')]
         [string]$Level = 'INFO'
     )
     $colors = @{
@@ -569,6 +619,7 @@ function Write-Log {
         NOMATCH = 'Yellow'
         WARN    = 'Yellow'
         ERROR   = 'Red'
+        AUTO    = 'DarkCyan'
     }
     $line = '[{0}] [{1,-7}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level, $Message
     Write-Host $line -ForegroundColor $colors[$Level]
@@ -910,6 +961,7 @@ function Complete-Field([string]$Typed, [string]$Word, [string]$Detail, [IntPtr]
     if (Test-Blocked $Word) {
         Write-Log ("'{0}' matched blocked word '{1}'. Field cleared and Enter pressed." -f $Typed, $Word) -Level BLOCKED
         Clear-FieldAndEnter
+        $script:F3Outcome = 'Blocked'
         return
     }
     # Exact-only words are never completed or corrected to: only the exact spelling
@@ -918,9 +970,12 @@ function Complete-Field([string]$Typed, [string]$Word, [string]$Detail, [IntPtr]
     if ($null -ne $exactOnly -and $exactOnly.Exact -and -not [string]::Equals($Typed.Trim(), $Word, [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Log ("'{0}' matched exact-only word '{1}' but is not spelled exactly. Field cleared and Enter pressed." -f $Typed, $exactOnly.Word) -Level BLOCKED
         Clear-FieldAndEnter
+        $script:F3Outcome = 'Blocked'
         return
     }
+    $script:F3Outcome = 'Error'
     if (Set-FieldText $Word) {
+        $script:F3Outcome = 'Replaced'
         # Aligned lines, coloured per character: green added, red removed, yellow changed.
         Write-ReplaceDiff $Typed $Word $Detail
         if ($Window -ne [IntPtr]::Zero) {
@@ -1188,6 +1243,7 @@ function Invoke-DeleteLast {
 # F3 - complete / replace from dictionary
 # ---------------------------------------------------------------------------
 function Invoke-Complete {
+    $script:F3Outcome = 'NoMatch'
     Invoke-WithClipboardSaved {
         # Remember the window being typed in so focus can go back to it after a pop-up.
         $targetWindow = [AutoDict.Native]::GetForegroundWindow()
@@ -1195,6 +1251,7 @@ function Invoke-Complete {
 
         if ($typed.Length -eq 0) {
             Write-Log 'Nothing to complete: the input field is empty.' -Level NOMATCH
+            $script:F3Outcome = 'Empty'
             return
         }
 
@@ -1202,6 +1259,7 @@ function Invoke-Complete {
         if ($null -ne $problem) {
             $script:JustReplaced = $null
             Write-NotAField 'F3' $problem
+            $script:F3Outcome = 'NotAField'
             return
         }
 
@@ -1220,6 +1278,7 @@ function Invoke-Complete {
                 Write-Log ("'{0}' was just auto-replaced by F3 (you typed '{1}'). Field left as is; press F3 again to accept it and continue." -f $recent.Word, $recent.From) -Level WARN
                 $recent.Warned = $true
                 $script:JustReplaced = $recent
+                $script:F3Outcome = 'Warned'
                 return
             }
             Write-Log ("Confirmed '{0}'. Continuing." -f $recent.Word) -Level INFO
@@ -1231,11 +1290,13 @@ function Invoke-Complete {
             # Capitals do not matter: the field is left exactly as typed.
             Write-Log ("Perfect match: '{0}' (exact-only word)" -f $exactOnly.Word) -Level PERFECT
             Send-Enter
+            $script:F3Outcome = 'Perfect'
             return
         }
         if ($null -ne $exactOnly) {
             Write-Log ("'{0}' looks like exact-only word '{1}' but is not spelled exactly. Field cleared and Enter pressed." -f $typed, $exactOnly.Word) -Level BLOCKED
             Clear-FieldAndEnter
+            $script:F3Outcome = 'Blocked'
             return
         }
 
@@ -1266,6 +1327,7 @@ function Invoke-Complete {
                 # Capitals do not matter: the field is left exactly as typed.
                 Write-Log ("Perfect match: '{0}'" -f $w) -Level PERFECT
                 Send-Enter
+                $script:F3Outcome = 'Perfect'
                 return
             }
         }
@@ -1343,6 +1405,7 @@ function Invoke-Complete {
 
         if ($null -eq $choice) {
             Write-Log 'Selection cancelled. Field left unchanged.' -Level NOMATCH
+            $script:F3Outcome = 'Cancelled'
             return
         }
         Complete-Field $original $choice ('chosen from {0} tied entries' -f $candidates.Count) $targetWindow
@@ -1416,6 +1479,110 @@ function Invoke-Quit {
 }
 
 # ---------------------------------------------------------------------------
+# Ctrl+Alt+A - auto mode
+#   About once a second, while you are not typing, run F3 on the focused field of
+#   the window auto mode was turned on in. The second after each Enter gives the
+#   app time to move on to the next field.
+#     Perfect match           -> Enter, then the next field a second later
+#     Blocked / look-alike    -> field cleared + Enter, then the same
+#     Anything else           -> pause and wait for you:
+#        replaced : F3 accepts it (Enter), or press Enter yourself
+#        empty    : press Enter, F2 or F3
+#        other    : F3 tries again, or press Enter / F2 to carry on
+# ---------------------------------------------------------------------------
+function Suspend-Auto([string]$Reason) {
+    $script:Auto.Paused       = $true
+    $script:Auto.Reason       = $Reason
+    $script:Auto.EnterWasDown = [AutoDict.Native]::IsKeyDown($VK_RETURN)
+    Write-Log ('Auto paused: {0}' -f $Reason) -Level AUTO
+}
+
+function Resume-Auto([string]$Why) {
+    $script:Auto.Paused   = $false
+    $script:Auto.LastTick = $script:AutoClock.ElapsedMilliseconds
+    Write-Log ('Auto resumed ({0}).' -f $Why) -Level AUTO
+}
+
+# After any F3 run in the auto window: carry on, or pause with the reason.
+function Update-AutoAfterF3([switch]$Manual) {
+    # F3 on an empty field means "continue".
+    if ($Manual -and $script:F3Outcome -eq 'Empty') {
+        if ($script:Auto.Paused) { Resume-Auto 'F3 pressed' }
+        return
+    }
+    switch ($script:F3Outcome) {
+        # Enter was pressed for you: the next check (one interval later) is the next field.
+        'Perfect' { if ($script:Auto.Paused) { Resume-Auto 'perfect match' } }
+        'Blocked' { if ($script:Auto.Paused) { Resume-Auto 'blocked word cleared' } }
+        'Replaced' {
+            # The next F3 accepts it straight away (no extra double-F3 warning).
+            if ($null -ne $script:JustReplaced) { $script:JustReplaced.Warned = $true }
+            Suspend-Auto 'word replaced - press F3 to accept it, or Enter to submit it yourself'
+        }
+        'Empty'     { Suspend-Auto 'the field is empty - press Enter, F2 or F3 to continue' }
+        'NotAField' { Suspend-Auto 'that does not look like a text field - click into one, then press F3' }
+        'Warned'    { Suspend-Auto 'word was just replaced - press F3 again to accept it' }
+        'Cancelled' { Suspend-Auto 'tie selection cancelled - press F3 to try again, or Enter / F2 to continue' }
+        default     { Suspend-Auto 'no match - fix the field and press F3, or press Enter / F2 to continue' }
+    }
+}
+
+function Switch-AutoMode {
+    if ($script:Auto.On) {
+        $script:Auto.On = $false
+        $script:Auto.Paused = $false
+        Write-Log 'Auto mode OFF.' -Level AUTO
+        return
+    }
+    $script:Auto.On       = $true
+    $script:Auto.Paused   = $false
+    $script:Auto.Away     = $false
+    $script:Auto.Window   = [AutoDict.Native]::GetForegroundWindow()
+    $script:Auto.LastTick = $script:AutoClock.ElapsedMilliseconds
+    Write-Log ('Auto mode ON: checking this window about every {0} ms while you are idle. Ctrl+Alt+A turns it off.' -f $AutoIntervalMs) -Level AUTO
+}
+
+# Called from the main loop.
+function Invoke-AutoStep {
+    if (-not $script:Auto.On) { return }
+
+    # Only ever act in the window auto mode was turned on in.
+    $front = [AutoDict.Native]::GetForegroundWindow()
+    if ($front -ne $script:Auto.Window) {
+        if (-not $script:Auto.Away) {
+            $script:Auto.Away = $true
+            Write-Log 'Auto waiting: another window is in front. It only acts in the window it was turned on in.' -Level AUTO
+        }
+        return
+    }
+    if ($script:Auto.Away) {
+        $script:Auto.Away = $false
+        $script:Auto.LastTick = $script:AutoClock.ElapsedMilliseconds
+        Write-Log 'Auto: back in its window.' -Level AUTO
+    }
+
+    # While paused, a NEW Enter press (not one already held when it paused) means "carry on".
+    $down = [AutoDict.Native]::IsKeyDown($VK_RETURN)
+    $newEnter = $down -and -not $script:Auto.EnterWasDown
+    $script:Auto.EnterWasDown = $down
+    if ($script:Auto.Paused) {
+        if ($newEnter) { Resume-Auto 'Enter pressed' }
+        return
+    }
+
+    # Wait for the interval, and never act while you are typing or using the mouse.
+    if (($script:AutoClock.ElapsedMilliseconds - $script:Auto.LastTick) -lt $AutoIntervalMs) { return }
+    if ([AutoDict.Native]::IdleMilliseconds() -lt $AutoIdleMs) { return }
+
+    $script:Auto.LastTick = $script:AutoClock.ElapsedMilliseconds
+
+    $script:JustReplaced = $null
+    Invoke-Complete
+    Update-AutoAfterF3
+    $script:Auto.LastTick = $script:AutoClock.ElapsedMilliseconds
+}
+
+# ---------------------------------------------------------------------------
 # Console commands
 # ---------------------------------------------------------------------------
 function Show-Help {
@@ -1428,6 +1595,7 @@ function Show-Help {
     Write-Host '    Shift+F4    search box to delete an entry'
     Write-Host '    Ctrl+Alt+C  reset the dictionary to the default words'
     Write-Host '    Ctrl+Alt+Q  empty the dictionary and exit'
+    Write-Host '    Ctrl+Alt+A  auto mode on/off: runs F3 about every second while you are idle'
     Write-Host '  In this window:  C = reset to defaults   L = list   H = help   Q = quit'
     Write-Host '  Replace log colours: ' -NoNewline
     Write-Host 'added' -ForegroundColor $DiffColors.Added -NoNewline;     Write-Host ', ' -NoNewline
@@ -1457,13 +1625,21 @@ try { [void][Console]::KeyAvailable } catch { $consoleKeys = $false }
 # Hotkeys
 # ---------------------------------------------------------------------------
 $Hotkeys = @(
-    @{ Id = 1; Name = 'F2';         Mods = 0;                       Vk = $VK_F2; Action = { Invoke-AddEntry } }
+    @{ Id = 1; Name = 'F2';         Mods = 0;                       Vk = $VK_F2; Action = {
+            Invoke-AddEntry
+            if ($script:Auto.On -and $script:Auto.Paused) { Resume-Auto 'F2 pressed' }
+        } }
     @{ Id = 2; Name = 'Shift+F2';   Mods = $MOD_SHIFT;              Vk = $VK_F2; Action = { Invoke-DeleteLast } }
-    @{ Id = 3; Name = 'F3';         Mods = 0;                       Vk = $VK_F3; Action = { Invoke-Complete } }
+    @{ Id = 3; Name = 'F3';         Mods = 0;                       Vk = $VK_F3; Action = {
+            $inAutoWindow = $script:Auto.On -and ([AutoDict.Native]::GetForegroundWindow() -eq $script:Auto.Window)
+            Invoke-Complete
+            if ($inAutoWindow) { Update-AutoAfterF3 -Manual }
+        } }
     @{ Id = 4; Name = 'F4';         Mods = 0;                       Vk = $VK_F4; Action = { Invoke-SearchReplace } }
     @{ Id = 5; Name = 'Shift+F4';   Mods = $MOD_SHIFT;              Vk = $VK_F4; Action = { Invoke-SearchDelete } }
     @{ Id = 6; Name = 'Ctrl+Alt+C'; Mods = $MOD_CONTROL + $MOD_ALT; Vk = $VK_C;  Action = { Reset-Dictionary } }
     @{ Id = 7; Name = 'Ctrl+Alt+Q'; Mods = $MOD_CONTROL + $MOD_ALT; Vk = $VK_Q;  Action = { Invoke-Quit } }
+    @{ Id = 8; Name = 'Ctrl+Alt+A'; Mods = $MOD_CONTROL + $MOD_ALT; Vk = $VK_A;  Action = { Switch-AutoMode } }
 )
 $HotkeyById = @{}
 foreach ($hk in $Hotkeys) { $HotkeyById[$hk.Id] = $hk }
@@ -1514,6 +1690,11 @@ try {
             catch {
                 Write-Log ('{0} failed: {1}' -f $hk.Name, $_.Exception.Message) -Level ERROR
             }
+        }
+
+        if ($script:Running) {
+            try { Invoke-AutoStep }
+            catch { Write-Log ('Auto mode failed: {0}' -f $_.Exception.Message) -Level ERROR; $script:Auto.Paused = $true }
         }
 
         if ($consoleKeys -and $script:Running) {
