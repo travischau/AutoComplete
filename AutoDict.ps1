@@ -177,7 +177,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 # Native helpers (hotkeys, simulated keys, clipboard, focus, matching)
 # Pure P/Invoke, no extra assemblies, so it compiles on PS 3.0 through 7+.
 # ---------------------------------------------------------------------------
-$NativeVersion = 7
+$NativeVersion = 8
 $existingType = 'AutoDict.Native' -as [type]
 if ($existingType) {
     $versionField = $existingType.GetField('Version')
@@ -197,7 +197,7 @@ namespace AutoDict
 {
     public static class Native
     {
-        public const int Version = 7;
+        public const int Version = 8;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
@@ -409,36 +409,94 @@ namespace AutoDict
             return 2;
         }
 
+        // Among the alignments with the fewest edits, the one with the fewest colour
+        // changes (op kind switches) wins, so matching letters stay together:
+        // "race" -> "racecar" is RACE + CAR added, "apple pie" -> "apple" is APPLE
+        // + " PIE" removed. Remaining ties put matches first and gaps last.
+        const string OpKinds = "=~-+";
+
         public static string Align(string from, string to)
         {
             int n = from.Length, m = to.Length;
-            int[,] d = new int[n + 1, m + 1];
-            for (int i = 0; i <= n; i++) d[i, 0] = 2 * i;
-            for (int j = 0; j <= m; j++) d[0, j] = 2 * j;
-            for (int i = 1; i <= n; i++)
-                for (int j = 1; j <= m; j++)
-                    d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 2, d[i, j - 1] + 2), d[i - 1, j - 1] + SubCost(from[i - 1], to[j - 1]));
+            const long Seg = 1;          // one colour change
+            const long Edit = 1L << 20;  // one cost unit outweighs any number of colour changes
+            const long Inf = long.MaxValue / 4;
+            // best[k][i, j]: best score aligning from[0..i) with to[0..j) ending with op k.
+            long[][,] best = new long[4][,];
+            for (int k = 0; k < 4; k++)
+            {
+                best[k] = new long[n + 1, m + 1];
+                for (int i = 0; i <= n; i++)
+                    for (int j = 0; j <= m; j++) best[k][i, j] = Inf;
+            }
+            for (int i = 0; i <= n; i++)
+                for (int j = 0; j <= m; j++)
+                {
+                    if (i == 0 && j == 0) continue;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int pi = i, pj = j; long cost;
+                        if (k <= 1)
+                        {   // '=' or '~': one character from each side
+                            if (i == 0 || j == 0) continue;
+                            int c = SubCost(from[i - 1], to[j - 1]);
+                            if ((k == 0) != (c == 0)) continue;
+                            pi = i - 1; pj = j - 1; cost = c;
+                        }
+                        else if (k == 2) { if (i == 0) continue; pi = i - 1; cost = 2; }   // '-'
+                        else             { if (j == 0) continue; pj = j - 1; cost = 2; }   // '+'
+                        long prev;
+                        if (pi == 0 && pj == 0) prev = Seg;   // first op starts the first run
+                        else
+                        {
+                            prev = Inf;
+                            for (int t = 0; t < 4; t++)
+                            {
+                                long v = best[t][pi, pj];
+                                if (v >= Inf) continue;
+                                if (t != k) v += Seg;
+                                if (v < prev) prev = v;
+                            }
+                            if (prev >= Inf) continue;
+                        }
+                        best[k][i, j] = prev + cost * Edit;
+                    }
+                }
 
-            // Walk back from the end, preferring same/changed, then removed, then added.
+            // Walk back from the end. On ties, prefer a gap at the end ('+', '-'),
+            // so matches come first; inside, prefer staying in the same run.
             System.Text.StringBuilder ops = new System.Text.StringBuilder();
             int a = n, b = m;
+            int cur = -1;
+            int[] endOrder = { 3, 2, 0, 1 };
+            if (n > 0 || m > 0)
+            {
+                long bestEnd = Inf;
+                foreach (int k in endOrder)
+                    if (best[k][n, m] < bestEnd) { bestEnd = best[k][n, m]; cur = k; }
+            }
             while (a > 0 || b > 0)
             {
-                if (a > 0 && b > 0 && d[a, b] == d[a - 1, b - 1] + SubCost(from[a - 1], to[b - 1]))
+                ops.Append(OpKinds[cur]);
+                int pa = a, pb = b; long cost;
+                if (cur <= 1) { pa--; pb--; cost = SubCost(from[a - 1], to[b - 1]); }
+                else if (cur == 2) { pa--; cost = 2; }
+                else { pb--; cost = 2; }
+                long need = best[cur][a, b] - cost * Edit;
+                int next = -1;
+                if (pa > 0 || pb > 0)
                 {
-                    ops.Append(from[a - 1] == to[b - 1] ? '=' : '~');
-                    a--; b--;
+                    // Same run first, then the end order.
+                    int[] order = { cur, 3, 2, 0, 1 };
+                    foreach (int t in order)
+                    {
+                        long v = best[t][pa, pb];
+                        if (v >= Inf) continue;
+                        if (t != cur) v += Seg;
+                        if (v == need) { next = t; break; }
+                    }
                 }
-                else if (a > 0 && d[a, b] == d[a - 1, b] + 2)
-                {
-                    ops.Append('-');
-                    a--;
-                }
-                else
-                {
-                    ops.Append('+');
-                    b--;
-                }
+                a = pa; b = pb; cur = next;
             }
             char[] arr = ops.ToString().ToCharArray();
             Array.Reverse(arr);
